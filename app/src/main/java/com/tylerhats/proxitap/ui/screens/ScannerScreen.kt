@@ -11,14 +11,14 @@ import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.background
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.unit.dp
@@ -28,6 +28,7 @@ import com.google.mlkit.vision.barcode.BarcodeScannerOptions
 import com.google.mlkit.vision.barcode.BarcodeScanning
 import com.google.mlkit.vision.barcode.common.Barcode
 import com.google.mlkit.vision.common.InputImage
+import com.tylerhats.proxitap.util.SecurityUtils
 import java.util.concurrent.Executors
 
 @OptIn(ExperimentalGetImage::class)
@@ -51,6 +52,14 @@ fun ScannerScreen(
     var cameraProvider by remember { mutableStateOf<ProcessCameraProvider?>(null) }
     var isTransitioning by remember { mutableStateOf(false) }
 
+    val analyzerExecutor = remember { Executors.newSingleThreadExecutor() }
+    val barcodeScanner = remember {
+        val options = BarcodeScannerOptions.Builder()
+            .setBarcodeFormats(Barcode.FORMAT_QR_CODE)
+            .build()
+        BarcodeScanning.getClient(options)
+    }
+
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission(),
         onResult = { granted ->
@@ -62,9 +71,7 @@ fun ScannerScreen(
         isTransitioning = true
         try {
             cameraProvider?.unbindAll()
-        } catch (e: Exception) {
-            e.printStackTrace()
-        }
+        } catch (_: Exception) {}
         action()
     }
 
@@ -72,9 +79,11 @@ fun ScannerScreen(
         onDispose {
             try {
                 cameraProvider?.unbindAll()
-            } catch (e: Exception) {
-                e.printStackTrace()
-            }
+            } catch (_: Exception) {}
+            try {
+                barcodeScanner.close()
+            } catch (_: Exception) {}
+            analyzerExecutor.shutdown()
         }
     }
 
@@ -93,7 +102,7 @@ fun ScannerScreen(
     ) {
         Text("Scan QR Code", style = MaterialTheme.typography.headlineMedium)
         Spacer(modifier = Modifier.height(32.dp))
-        
+
         if (hasCameraPermission) {
             Box(
                 modifier = Modifier
@@ -107,7 +116,6 @@ fun ScannerScreen(
                         factory = { ctx ->
                             val previewView = PreviewView(ctx)
                             val cameraProviderFuture = ProcessCameraProvider.getInstance(ctx)
-                            val executor = Executors.newSingleThreadExecutor()
 
                             cameraProviderFuture.addListener({
                                 val provider = cameraProviderFuture.get()
@@ -116,24 +124,19 @@ fun ScannerScreen(
                                     it.setSurfaceProvider(previewView.surfaceProvider)
                                 }
 
-                                val options = BarcodeScannerOptions.Builder()
-                                    .setBarcodeFormats(Barcode.FORMAT_QR_CODE)
-                                    .build()
-                                val scanner = BarcodeScanning.getClient(options)
-
                                 val imageAnalysis = ImageAnalysis.Builder()
                                     .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                                     .build()
 
-                                imageAnalysis.setAnalyzer(executor) { imageProxy ->
+                                imageAnalysis.setAnalyzer(analyzerExecutor) { imageProxy ->
                                     val mediaImage = imageProxy.image
                                     if (mediaImage != null) {
                                         val image = InputImage.fromMediaImage(mediaImage, imageProxy.imageInfo.rotationDegrees)
-                                        scanner.process(image)
+                                        barcodeScanner.process(image)
                                             .addOnSuccessListener { barcodes ->
                                                 for (barcode in barcodes) {
                                                     val value = barcode.rawValue
-                                                    if (value != null && value.contains("https://pt.htsth.app/join")) {
+                                                    if (value != null && SecurityUtils.isValidProxiTapJoinUri(value)) {
                                                         imageAnalysis.clearAnalyzer()
                                                         ContextCompat.getMainExecutor(context).execute {
                                                             cleanupAndNavigate {
@@ -153,7 +156,6 @@ fun ScannerScreen(
                                 }
 
                                 val cameraSelector = CameraSelector.DEFAULT_BACK_CAMERA
-
                                 try {
                                     provider.unbindAll()
                                     provider.bindToLifecycle(
@@ -174,9 +176,7 @@ fun ScannerScreen(
                             cameraProviderFuture.addListener({
                                 try {
                                     cameraProviderFuture.get().unbindAll()
-                                } catch (e: Exception) {
-                                    e.printStackTrace()
-                                }
+                                } catch (_: Exception) {}
                             }, ContextCompat.getMainExecutor(ctx.context))
                         },
                         modifier = Modifier.fillMaxSize()
@@ -206,15 +206,15 @@ fun ScannerScreen(
                 )
             }
         }
-        
+
         Spacer(modifier = Modifier.height(16.dp))
         Text(
             text = "Point your camera at the Host's screen",
             style = MaterialTheme.typography.bodyMedium
         )
-        
+
         Spacer(modifier = Modifier.weight(1f))
-        
+
         OutlinedButton(
             onClick = {
                 cleanupAndNavigate {

@@ -26,13 +26,15 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
     <!-- Camera for QR -->
     <uses-permission android:name="android.permission.CAMERA" />
 
     <application
-        android:allowBackup="true"
+        android:allowBackup="false"
+        android:allowAudioPlaybackCapture="true"
         android:label="ProxiTap"
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher"
@@ -60,13 +62,21 @@
         
         <activity
             android:name=".ui.screens.WebBrowserActivity"
+            android:label="ProxiTap Web Player"
+            android:launchMode="singleTop"
             android:process=":browser"
             android:theme="@style/Theme.ProxiTap"
-            android:exported="false" />
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/plain" />
+            </intent-filter>
+        </activity>
 
         <service
             android:name=".audio.CallService"
-            android:foregroundServiceType="microphone|connectedDevice|mediaProjection"
+            android:foregroundServiceType="microphone|connectedDevice|mediaProjection|mediaPlayback"
             android:exported="false" />
     </application>
 

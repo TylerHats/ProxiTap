@@ -13,10 +13,13 @@ class HardwarePttManager(
     private val onToggleMute: () -> Unit
 ) {
     private var mediaSession: MediaSession? = null
+
+    private var isVoiceCallActive: Boolean = false
+
     var isHardwarePttEnabled: Boolean = false
         set(value) {
             field = value
-            mediaSession?.isActive = value
+            updateSessionActiveState()
         }
 
     init {
@@ -34,7 +37,9 @@ class HardwarePttManager(
 
         mediaSession?.setCallback(object : MediaSession.Callback() {
             override fun onMediaButtonEvent(mediaButtonIntent: Intent): Boolean {
-                if (!isHardwarePttEnabled) return super.onMediaButtonEvent(mediaButtonIntent)
+                if (!isVoiceCallActive || !isHardwarePttEnabled) {
+                    return super.onMediaButtonEvent(mediaButtonIntent)
+                }
 
                 val keyEvent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                     mediaButtonIntent.getParcelableExtra(Intent.EXTRA_KEY_EVENT, KeyEvent::class.java)
@@ -60,19 +65,28 @@ class HardwarePttManager(
         })
     }
 
+    private fun updateSessionActiveState() {
+        try {
+            mediaSession?.isActive = isVoiceCallActive && isHardwarePttEnabled
+        } catch (_: Exception) {}
+    }
+
     fun start() {
-        mediaSession?.isActive = isHardwarePttEnabled
+        isVoiceCallActive = true
+        updateSessionActiveState()
     }
 
     fun stop() {
-        mediaSession?.isActive = false
+        isVoiceCallActive = false
+        updateSessionActiveState()
     }
 
     fun release() {
+        isVoiceCallActive = false
         try {
             mediaSession?.isActive = false
             mediaSession?.release()
-        } catch (e: Exception) {}
+        } catch (_: Exception) {}
         mediaSession = null
     }
 }

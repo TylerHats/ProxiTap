@@ -28,11 +28,16 @@ fun SettingsScreen(
     var bluetoothMic by remember { mutableStateOf(prefs.getBoolean("bluetooth_mic", true)) }
     var hardwarePtt by remember { mutableStateOf(prefs.getBoolean("hardware_ptt", false)) }
     
-    val bitrateOptions = remember { listOf(2000, 4000, 8000, 16000, 32000, 64000, 128000, 256000) }
+    val bitrateOptions = remember { listOf(8000, 16000, 24000, 32000, 48000, 64000, 128000, 256000) }
     var currentBitrateIndex by remember {
         val currentBitrate = prefs.getInt("opus_bitrate", 64000)
-        val idx = bitrateOptions.indexOf(currentBitrate)
-        mutableStateOf(if (idx != -1) idx.toFloat() else 5f)
+        val exactIdx = bitrateOptions.indexOf(currentBitrate)
+        val idx = if (exactIdx != -1) {
+            exactIdx
+        } else {
+            bitrateOptions.indexOfFirst { it >= currentBitrate }.takeIf { it != -1 } ?: 5
+        }
+        mutableStateOf(idx.toFloat())
     }
     var dynamicBitrateEnabled by remember { mutableStateOf(prefs.getBoolean("dynamic_bitrate_enabled", true)) }
     
@@ -295,8 +300,8 @@ fun SettingsScreen(
                         enabled = isHost && !dynamicBitrateEnabled
                     )
                     Text(
-                        text = if (dynamicBitrateEnabled) "Managed automatically based on connection quality." 
-                               else "Snaps to: 2, 4, 8, 16, 32, 64, 128, or 256 kbps.",
+                        text = if (dynamicBitrateEnabled) "Managed automatically based on connection quality."
+                               else "Snaps to: 8, 16, 24, 32, 48, 64, 128, or 256 kbps.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )

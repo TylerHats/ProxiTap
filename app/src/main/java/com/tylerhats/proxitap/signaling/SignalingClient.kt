@@ -1,6 +1,7 @@
 package com.tylerhats.proxitap.signaling
 
 import android.util.Log
+import com.tylerhats.proxitap.util.SecurityUtils
 import io.ktor.client.*
 import io.ktor.client.engine.cio.*
 import io.ktor.client.plugins.websocket.*
@@ -22,20 +23,24 @@ enum class ConnectionState {
 }
 
 class SignalingClient(
-    private val hostIp: String,
+    initialHostIp: String,
     private val port: Int = 8080,
     private val onStatusMessage: ((String) -> Unit)? = null
 ) {
 
+    @Volatile
+    private var currentHostIp: String = normalizeHost(initialHostIp)
+
     private val client = HttpClient(CIO) {
         install(WebSockets) {
-            pingInterval = 10_000L
+            pingInterval = 4_000L
         }
         engine {
-            requestTimeout = 5_000L
+            requestTimeout = 3_000L
         }
     }
 
+    @Volatile
     private var session: DefaultClientWebSocketSession? = null
     private var connectionScope: CoroutineScope? = null
     @Volatile
@@ -47,7 +52,10 @@ class SignalingClient(
     )
     val incomingMessages = _incomingMessages.asSharedFlow()
 
-    private val _incomingAudio = MutableSharedFlow<ByteArray>(extraBufferCapacity = 128)
+    private val _incomingAudio = MutableSharedFlow<ByteArray>(
+        extraBufferCapacity = 128,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST
+    )
     val incomingAudio = _incomingAudio.asSharedFlow()
 
     private val outgoingAudioChannel = Channel<ByteArray>(
@@ -58,35 +66,81 @@ class SignalingClient(
     private val _connectionState = MutableStateFlow(ConnectionState.DISCONNECTED)
     val connectionState: StateFlow<ConnectionState> = _connectionState.asStateFlow()
 
-    fun connect(myPeerId: String, deviceName: String) {
+    @Volatile
+    private var joinPeerId: String = ""
+    @Volatile
+    private var joinDeviceName: String = ""
+    @Volatile
+    private var joinPin: String = ""
+    @Volatile
+    private var joinSessionId: String = ""
+
+    private fun normalizeHost(raw: String): String {
+        val trimmed = raw.trim()
+        return if (trimmed.contains(":") && !trimmed.startsWith("[")) {
+            "[$trimmed]"
+        } else {
+            trimmed
+        }
+    }
+
+    /**
+     * Updates the Host IP after a Wi-Fi Aware / Hotspot reconnect so the WebSocket loop
+     * immediately dials the new interface/IPv6 address instead of retrying a stale endpoint.
+     */
+    fun updateHostIp(newIp: String) {
+        val normalized = normalizeHost(newIp)
+        if (normalized.isBlank() || normalized == currentHostIp) return
+        Log.d("SignalingClient", "Updating Signaling Host IP to: $normalized (was $currentHostIp)")
+        currentHostIp = normalized
+        val staleSession = session
+        session = null
+        connectionScope?.launch {
+            try { staleSession?.close() } catch (_: Exception) {}
+        }
+    }
+
+    fun connect(myPeerId: String, deviceName: String, pin: String = "", sessionId: String = "") {
         isIntentionallyDisconnected = false
-        startReconnectLoop(myPeerId, deviceName)
+        joinPeerId = myPeerId
+        joinDeviceName = deviceName
+        joinPin = pin
+        joinSessionId = sessionId
+        startReconnectLoop()
+    }
+
+    private fun buildJoinJson(myPeerId: String, deviceName: String): JSONObject {
+        return JSONObject().apply {
+            put("type", "JOIN")
+            put("peerId", myPeerId)
+            put("deviceName", SecurityUtils.sanitizeDisplayName(deviceName))
+            if (joinPin.isNotBlank()) {
+                put("pinHash", SecurityUtils.hashPin(joinPin, joinSessionId))
+            }
+        }
     }
 
     fun sendJoinMessage(myPeerId: String, deviceName: String) {
-        val joinMsg = JSONObject().apply {
-            put("type", "JOIN")
-            put("peerId", myPeerId)
-            put("deviceName", deviceName)
-        }
-        sendMessage(joinMsg)
+        sendMessage(buildJoinJson(myPeerId, deviceName))
     }
 
-    private fun startReconnectLoop(myPeerId: String, deviceName: String) {
+    private fun startReconnectLoop() {
         connectionScope?.cancel()
-        connectionScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+        val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+        connectionScope = scope
 
-        connectionScope?.launch {
+        scope.launch {
             var consecutiveFailures = 0
             var everConnected = false
 
             while (!isIntentionallyDisconnected && isActive) {
                 _connectionState.value = ConnectionState.CONNECTING
+                val targetHost = currentHostIp
                 try {
-                    Log.d("SignalingClient", "Attempting to connect to ws://$hostIp:$port/signaling (attempt ${consecutiveFailures + 1})")
+                    Log.d("SignalingClient", "Attempting to connect to ws://$targetHost:$port/signaling (attempt ${consecutiveFailures + 1})")
                     client.webSocket(
                         method = HttpMethod.Get,
-                        host = hostIp,
+                        host = targetHost,
                         port = port,
                         path = "/signaling"
                     ) {
@@ -100,8 +154,7 @@ class SignalingClient(
                             onStatusMessage?.invoke("Signaling link connected")
                         }
 
-                        // Clear any buffered stale frames before starting
-                        while (outgoingAudioChannel.tryReceive().isSuccess) { /* clear */ }
+                        while (outgoingAudioChannel.tryReceive().isSuccess) { /* clear stale frames */ }
 
                         val sendJob = launch {
                             for (data in outgoingAudioChannel) {
@@ -114,19 +167,12 @@ class SignalingClient(
                             }
                         }
 
-                        // Send JOIN immediately
-                        val joinMsg = JSONObject().apply {
-                            put("type", "JOIN")
-                            put("peerId", myPeerId)
-                            put("deviceName", deviceName)
-                        }
-                        send(Frame.Text(joinMsg.toString()))
+                        send(Frame.Text(buildJoinJson(joinPeerId, joinDeviceName).toString()))
 
                         try {
                             incoming.consumeEach { frame ->
                                 if (frame is Frame.Text) {
                                     val text = frame.readText()
-                                    Log.d("SignalingClient", "Received message: $text")
                                     val json = JSONObject(text)
                                     val type = json.optString("type")
                                     if (type == "SESSION_CLOSED") {
@@ -170,13 +216,16 @@ class SignalingClient(
                 session = null
 
                 if (!isIntentionallyDisconnected) {
-                    val backoffMs = when (consecutiveFailures) {
-                        1 -> 450L
-                        2 -> 800L
-                        3 -> 1200L
-                        else -> 2000L
+                    val backoffMs = if (currentHostIp != targetHost) {
+                        50L // Immediately dial newly updated host IP
+                    } else {
+                        when (consecutiveFailures) {
+                            1 -> 300L
+                            2 -> 600L
+                            3 -> 1000L
+                            else -> 1500L
+                        }
                     }
-                    Log.d("SignalingClient", "Reconnecting in ${backoffMs}ms...")
                     delay(backoffMs)
                 }
             }
@@ -184,9 +233,10 @@ class SignalingClient(
     }
 
     fun sendMessage(json: JSONObject) {
+        val activeSession = session ?: return
         connectionScope?.launch {
             try {
-                session?.send(Frame.Text(json.toString()))
+                activeSession.send(Frame.Text(json.toString()))
             } catch (e: Exception) {
                 Log.w("SignalingClient", "Failed to send message: ${e.message}")
             }
@@ -194,10 +244,12 @@ class SignalingClient(
     }
 
     suspend fun sendMessageSuspend(json: JSONObject) {
-        try {
-            session?.send(Frame.Text(json.toString()))
-        } catch (e: Exception) {
-            Log.w("SignalingClient", "Failed to send message suspend: ${e.message}")
+        withTimeoutOrNull(350L) {
+            try {
+                session?.send(Frame.Text(json.toString()))
+            } catch (e: Exception) {
+                Log.w("SignalingClient", "Failed to send message suspend: ${e.message}")
+            }
         }
     }
 
@@ -208,12 +260,17 @@ class SignalingClient(
     fun disconnect() {
         Log.d("SignalingClient", "Disconnecting client")
         isIntentionallyDisconnected = true
-        while (outgoingAudioChannel.tryReceive().isSuccess) { /* drain */ }
-        connectionScope?.launch {
-            try { session?.close() } catch (e: Exception) {}
-            session = null
-            try { client.close() } catch (e: Exception) {}
-            connectionScope?.cancel()
+        while (outgoingAudioChannel.tryReceive().isSuccess) { /* clear */ }
+        val activeSession = session
+        session = null
+        val scopeToClose = connectionScope
+        connectionScope = null
+        CoroutineScope(Dispatchers.IO).launch {
+            withTimeoutOrNull(300L) {
+                try { activeSession?.close() } catch (_: Exception) {}
+                try { client.close() } catch (_: Exception) {}
+            }
+            scopeToClose?.cancel()
         }
     }
 }

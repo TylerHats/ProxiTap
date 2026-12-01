@@ -1,11 +1,17 @@
 package com.tylerhats.proxitap.audio
 
 import android.content.Context
+import android.media.AudioAttributes
 import android.media.AudioDeviceInfo
 import android.util.Log
 import org.webrtc.*
 import org.webrtc.audio.JavaAudioDeviceModule
+import java.util.Collections
+import java.util.Timer
+import java.util.TimerTask
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 class WebRtcClient(
     private val context: Context,
@@ -24,20 +30,21 @@ class WebRtcClient(
     private var preferredInputDevice: AudioDeviceInfo? = null
     private var localAudioSource: AudioSource? = null
     private var localAudioTrack: AudioTrack? = null
-    private var rootEglBase: EglBase? = null
-    
+
     private val peerConnections = ConcurrentHashMap<String, PeerConnection>()
     private val remoteDescriptionSet = ConcurrentHashMap.newKeySet<String>()
     private val pendingIceCandidates = ConcurrentHashMap<String, MutableList<IceCandidate>>()
+    private val lastPacketsLost = ConcurrentHashMap<String, Long>()
+    private val lastPacketsReceived = ConcurrentHashMap<String, Long>()
 
     var isNoiseSuppressionEnabled: Boolean = true
     var isAcousticEchoCancellationEnabled: Boolean = true
     var opusDtxEnabled: Boolean = true
     var opusBitrateBps: Int = 64000
 
-    fun hasWebRtcInitialized(): Boolean {
-        return peerConnectionFactory != null
-    }
+    private var audioLevelTimer: Timer? = null
+
+    fun hasWebRtcInitialized(): Boolean = peerConnectionFactory != null
 
     fun setPreferredInputDevice(device: AudioDeviceInfo?) {
         preferredInputDevice = device
@@ -54,28 +61,36 @@ class WebRtcClient(
     }
 
     private fun initWebRtc() {
-        Log.d("WebRtcClient", "Initializing WebRTC")
-        PeerConnectionFactory.initialize(
-            PeerConnectionFactory.InitializationOptions.builder(context)
-                .setEnableInternalTracer(true)
-                .createInitializationOptions()
-        )
+        Log.d("WebRtcClient", "Initializing Audio-Only WebRTC")
+        synchronized(WebRtcClient::class.java) {
+            if (!isGlobalInitDone) {
+                PeerConnectionFactory.initialize(
+                    PeerConnectionFactory.InitializationOptions.builder(context.applicationContext)
+                        .createInitializationOptions()
+                )
+                isGlobalInitDone = true
+            }
+        }
 
-        rootEglBase = EglBase.create()
+        val voiceAttrs = AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+            .build()
 
-        val options = PeerConnectionFactory.Options()
-        val defaultVideoEncoderFactory = DefaultVideoEncoderFactory(rootEglBase?.eglBaseContext, true, true)
-        val defaultVideoDecoderFactory = DefaultVideoDecoderFactory(rootEglBase?.eglBaseContext)
+        val hwAec = isAcousticEchoCancellationEnabled && JavaAudioDeviceModule.isBuiltInAcousticEchoCancelerSupported()
+        val hwNs = isNoiseSuppressionEnabled && JavaAudioDeviceModule.isBuiltInNoiseSuppressorSupported()
 
         val adm = JavaAudioDeviceModule.builder(context)
-            .setUseHardwareAcousticEchoCanceler(isAcousticEchoCancellationEnabled)
-            .setUseHardwareNoiseSuppressor(isNoiseSuppressionEnabled)
+            .setAudioAttributes(voiceAttrs)
+            .setUseHardwareAcousticEchoCanceler(hwAec)
+            .setUseHardwareNoiseSuppressor(hwNs)
             .setUseLowLatency(true)
             .setAudioRecordErrorCallback(object : JavaAudioDeviceModule.AudioRecordErrorCallback {
                 override fun onWebRtcAudioRecordInitError(errorMessage: String?) {
                     Log.e("WebRtcClient", "AudioRecord init error: $errorMessage")
                     onAudioError("Microphone init issue, retrying audio route...")
                 }
+
                 override fun onWebRtcAudioRecordStartError(
                     errorCode: JavaAudioDeviceModule.AudioRecordStartErrorCode?,
                     errorMessage: String?
@@ -83,6 +98,7 @@ class WebRtcClient(
                     Log.e("WebRtcClient", "AudioRecord start error ($errorCode): $errorMessage")
                     onAudioError("Microphone start issue, checking audio device...")
                 }
+
                 override fun onWebRtcAudioRecordError(errorMessage: String?) {
                     Log.e("WebRtcClient", "AudioRecord error: $errorMessage")
                 }
@@ -92,35 +108,36 @@ class WebRtcClient(
                     Log.e("WebRtcClient", "AudioTrack init error: $errorMessage")
                     onAudioError("Audio output init issue, checking audio device...")
                 }
+
                 override fun onWebRtcAudioTrackStartError(
                     errorCode: JavaAudioDeviceModule.AudioTrackStartErrorCode?,
                     errorMessage: String?
                 ) {
                     Log.e("WebRtcClient", "AudioTrack start error ($errorCode): $errorMessage")
                 }
+
                 override fun onWebRtcAudioTrackError(errorMessage: String?) {
                     Log.e("WebRtcClient", "AudioTrack error: $errorMessage")
                 }
             })
             .createAudioDeviceModule()
 
+        adm.setSpeakerMute(false)
+        adm.setMicrophoneMute(false)
         audioDeviceModule = adm
         preferredInputDevice?.let {
             try { adm.setPreferredInputDevice(it) } catch (_: Exception) {}
         }
 
+        // Audio-only PeerConnectionFactory: omit video factories / EglBase for faster startup and lower RAM
         peerConnectionFactory = PeerConnectionFactory.builder()
-            .setOptions(options)
+            .setOptions(PeerConnectionFactory.Options())
             .setAudioDeviceModule(adm)
-            .setVideoEncoderFactory(defaultVideoEncoderFactory)
-            .setVideoDecoderFactory(defaultVideoDecoderFactory)
             .createPeerConnectionFactory()
-            
-        adm.release()
     }
 
     private fun createLocalAudioTrack() {
-        if (peerConnectionFactory == null) return
+        val factory = peerConnectionFactory ?: return
 
         val audioConstraints = MediaConstraints().apply {
             mandatory.add(MediaConstraints.KeyValuePair("googEchoCancellation", isAcousticEchoCancellationEnabled.toString()))
@@ -129,8 +146,8 @@ class WebRtcClient(
             mandatory.add(MediaConstraints.KeyValuePair("googHighpassFilter", "true"))
         }
 
-        localAudioSource = peerConnectionFactory!!.createAudioSource(audioConstraints)
-        localAudioTrack = peerConnectionFactory!!.createAudioTrack("LOCAL_AUDIO_TRACK", localAudioSource)
+        localAudioSource = factory.createAudioSource(audioConstraints)
+        localAudioTrack = factory.createAudioTrack("LOCAL_AUDIO_TRACK", localAudioSource)
         localAudioTrack?.setEnabled(true)
         Log.d("WebRtcClient", "Local Audio Track created.")
     }
@@ -139,26 +156,23 @@ class WebRtcClient(
         localAudioTrack?.setEnabled(!muted)
     }
 
-    fun hasPeerConnection(peerId: String): Boolean {
-        return peerConnections.containsKey(peerId)
-    }
+    fun hasPeerConnection(peerId: String): Boolean = peerConnections.containsKey(peerId)
 
-    fun getIceConnectionState(peerId: String): PeerConnection.IceConnectionState? {
-        return peerConnections[peerId]?.iceConnectionState()
-    }
+    fun getIceConnectionState(peerId: String): PeerConnection.IceConnectionState? =
+        peerConnections[peerId]?.iceConnectionState()
 
     fun createPeerConnection(peerId: String, isHost: Boolean, signalingCallback: SignalingCallback) {
         Log.d("WebRtcClient", "Creating PeerConnection for $peerId (isHost=$isHost)")
-        if (peerConnectionFactory == null) return
+        val factory = peerConnectionFactory ?: return
 
         removePeerConnection(peerId)
         remoteDescriptionSet.remove(peerId)
-        pendingIceCandidates[peerId] = java.util.Collections.synchronizedList(mutableListOf())
+        pendingIceCandidates[peerId] = Collections.synchronizedList(mutableListOf())
 
-        // Empty ICE servers because we are on a local network (NAN/Hotspot)
-        val rtcConfig = PeerConnection.RTCConfiguration(emptyList())
-        rtcConfig.sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
-        rtcConfig.continualGatheringPolicy = PeerConnection.ContinualGatheringPolicy.GATHER_CONTINUALLY
+        val rtcConfig = PeerConnection.RTCConfiguration(emptyList()).apply {
+            sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
+            continualGatheringPolicy = PeerConnection.ContinualGatheringPolicy.GATHER_CONTINUALLY
+        }
 
         val pcObserver = object : PeerConnection.Observer {
             override fun onSignalingChange(p0: PeerConnection.SignalingState?) {}
@@ -181,25 +195,27 @@ class WebRtcClient(
             override fun onDataChannel(p0: DataChannel?) {}
             override fun onRenegotiationNeeded() {}
             override fun onAddTrack(receiver: RtpReceiver?, mediaStreams: Array<out MediaStream>?) {
-                Log.d("WebRtcClient", "Received remote track from $peerId")
-                // Track is automatically played by the AudioDeviceModule
+                Log.d("WebRtcClient", "Received remote track from $peerId (id=${receiver?.id()})")
+                try {
+                    receiver?.track()?.setEnabled(true)
+                } catch (e: Exception) {
+                    Log.w("WebRtcClient", "Failed to enable remote track: ${e.message}")
+                }
             }
         }
 
-        val pc = peerConnectionFactory!!.createPeerConnection(rtcConfig, pcObserver)
+        val pc = factory.createPeerConnection(rtcConfig, pcObserver)
         if (pc != null) {
             peerConnections[peerId] = pc
             if (isHost) {
                 localAudioTrack?.let {
-                    pc.addTransceiver(it, RtpTransceiver.RtpTransceiverInit(RtpTransceiver.RtpTransceiverDirection.SEND_RECV))
+                    pc.addTransceiver(
+                        it,
+                        RtpTransceiver.RtpTransceiverInit(RtpTransceiver.RtpTransceiverDirection.SEND_RECV)
+                    )
                 }
             }
         }
-    }
-
-    private fun mungeSdpForOpus(sdp: String): String {
-        val dtxValue = if (opusDtxEnabled) 1 else 0
-        return sdp.replace(Regex("a=fmtp:111(.*)"), "a=fmtp:111$1;usedtx=$dtxValue;maxaveragebitrate=$opusBitrateBps;stereo=0")
     }
 
     private fun flushPendingIceCandidates(peerId: String) {
@@ -230,7 +246,10 @@ class WebRtcClient(
         pc.createOffer(object : SdpObserver {
             override fun onCreateSuccess(sdp: SessionDescription?) {
                 if (sdp != null) {
-                    val munged = SessionDescription(sdp.type, mungeSdpForOpus(sdp.description))
+                    val munged = SessionDescription(
+                        sdp.type,
+                        mungeSdpForOpus(sdp.description, opusDtxEnabled, opusBitrateBps)
+                    )
                     pc.setLocalDescription(object : SdpObserver {
                         override fun onCreateSuccess(p0: SessionDescription?) {}
                         override fun onSetSuccess() {
@@ -239,7 +258,6 @@ class WebRtcClient(
                         override fun onCreateFailure(p0: String?) {}
                         override fun onSetFailure(p0: String?) {
                             Log.e("WebRtcClient", "SetLocalDescription failed on ICE restart: $p0")
-                            signalingCallback.onOfferCreated(peerId, munged.description)
                         }
                     }, munged)
                 }
@@ -257,7 +275,10 @@ class WebRtcClient(
         pc.createOffer(object : SdpObserver {
             override fun onCreateSuccess(sdp: SessionDescription?) {
                 if (sdp != null) {
-                    val munged = SessionDescription(sdp.type, mungeSdpForOpus(sdp.description))
+                    val munged = SessionDescription(
+                        sdp.type,
+                        mungeSdpForOpus(sdp.description, opusDtxEnabled, opusBitrateBps)
+                    )
                     pc.setLocalDescription(object : SdpObserver {
                         override fun onCreateSuccess(p0: SessionDescription?) {}
                         override fun onSetSuccess() {
@@ -266,7 +287,6 @@ class WebRtcClient(
                         override fun onCreateFailure(p0: String?) {}
                         override fun onSetFailure(p0: String?) {
                             Log.e("WebRtcClient", "SetLocalDescription failed on offer: $p0")
-                            signalingCallback.onOfferCreated(peerId, munged.description)
                         }
                     }, munged)
                 }
@@ -288,7 +308,6 @@ class WebRtcClient(
                 remoteDescriptionSet.add(peerId)
                 flushPendingIceCandidates(peerId)
 
-                // Configure local audio track on the transceiver to enable outgoing audio
                 for (transceiver in pc.transceivers) {
                     if (transceiver.mediaType == MediaStreamTrack.MediaType.MEDIA_TYPE_AUDIO) {
                         transceiver.setDirection(RtpTransceiver.RtpTransceiverDirection.SEND_RECV)
@@ -298,11 +317,13 @@ class WebRtcClient(
                     }
                 }
 
-                // Once remote description is set, create the answer
                 pc.createAnswer(object : SdpObserver {
                     override fun onCreateSuccess(answerSdp: SessionDescription?) {
                         if (answerSdp != null) {
-                            val munged = SessionDescription(answerSdp.type, mungeSdpForOpus(answerSdp.description))
+                            val munged = SessionDescription(
+                                answerSdp.type,
+                                mungeSdpForOpus(answerSdp.description, opusDtxEnabled, opusBitrateBps)
+                            )
                             pc.setLocalDescription(object : SdpObserver {
                                 override fun onCreateSuccess(p0: SessionDescription?) {}
                                 override fun onSetSuccess() {
@@ -311,7 +332,6 @@ class WebRtcClient(
                                 override fun onCreateFailure(p0: String?) {}
                                 override fun onSetFailure(p0: String?) {
                                     Log.e("WebRtcClient", "SetLocalDescription failed on answer: $p0")
-                                    signalingCallback.onAnswerCreated(peerId, munged.description)
                                 }
                             }, munged)
                         }
@@ -348,7 +368,7 @@ class WebRtcClient(
         if (!remoteDescriptionSet.contains(peerId)) {
             Log.d("WebRtcClient", "Queueing ICE candidate for $peerId until remote description is set")
             val list = pendingIceCandidates.getOrPut(peerId) {
-                java.util.Collections.synchronizedList(mutableListOf())
+                Collections.synchronizedList(mutableListOf())
             }
             list.add(candidate)
             return
@@ -357,35 +377,40 @@ class WebRtcClient(
         pc.addIceCandidate(candidate)
     }
 
-    private var audioLevelTimer: java.util.Timer? = null
-
     fun startAudioLevelMonitoring(onSpeakingChanged: (Boolean) -> Unit) {
         audioLevelTimer?.cancel()
-        audioLevelTimer = java.util.Timer()
-        audioLevelTimer?.scheduleAtFixedRate(object : java.util.TimerTask() {
+        val timer = Timer("ProxiTap-AudioLevel", true)
+        audioLevelTimer = timer
+        timer.scheduleAtFixedRate(object : TimerTask() {
             override fun run() {
-                var isAnySpeaking = false
-                
-                // If there are no peers connected, nobody is speaking
-                if (peerConnections.isEmpty()) {
+                val pcs = peerConnections.values.toList()
+                if (pcs.isEmpty()) {
                     onSpeakingChanged(false)
                     return
                 }
-
-                // In full mesh, we check if ANY remote peer is speaking
-                peerConnections.values.forEach { pc ->
-                    pc.getStats { report ->
-                        for (stat in report.statsMap.values) {
-                            if (stat.type == "inbound-rtp" && stat.members["kind"] == "audio") {
-                                val audioLevel = stat.members["audioLevel"] as? Double
-                                if (audioLevel != null && audioLevel > 0.05) {
-                                    isAnySpeaking = true
+                val anySpeaking = AtomicBoolean(false)
+                val remaining = AtomicInteger(pcs.size)
+                pcs.forEach { pc ->
+                    try {
+                        pc.getStats { report ->
+                            for (stat in report.statsMap.values) {
+                                if (stat.type == "inbound-rtp" && stat.members["kind"] == "audio") {
+                                    val audioLevel = (stat.members["audioLevel"] as? Number)?.toDouble()
+                                    if (audioLevel != null && audioLevel > 0.05) {
+                                        anySpeaking.set(true)
+                                    }
                                 }
                             }
+                            if (remaining.decrementAndGet() == 0) {
+                                onSpeakingChanged(anySpeaking.get())
+                            }
+                        }
+                    } catch (_: Exception) {
+                        if (remaining.decrementAndGet() == 0) {
+                            onSpeakingChanged(anySpeaking.get())
                         }
                     }
                 }
-                onSpeakingChanged(isAnySpeaking)
             }
         }, 0, 500)
     }
@@ -398,29 +423,34 @@ class WebRtcClient(
             try {
                 pc.close()
                 pc.dispose()
-            } catch (e: Exception) { Log.e("WebRtcClient", "Failed to dispose PC", e) }
+            } catch (e: Exception) {
+                Log.e("WebRtcClient", "Failed to dispose PC", e)
+            }
         }
         peerConnections.clear()
         remoteDescriptionSet.clear()
         pendingIceCandidates.clear()
-        
+        lastPacketsLost.clear()
+        lastPacketsReceived.clear()
+
         try { localAudioTrack?.dispose() } catch (e: Exception) { Log.e("WebRtcClient", "Failed to dispose localAudioTrack", e) }
         localAudioTrack = null
-        
+
         try { localAudioSource?.dispose() } catch (e: Exception) { Log.e("WebRtcClient", "Failed to dispose localAudioSource", e) }
         localAudioSource = null
-        
+
         try { peerConnectionFactory?.dispose() } catch (e: Exception) { Log.e("WebRtcClient", "Failed to dispose factory", e) }
         peerConnectionFactory = null
+
+        try { audioDeviceModule?.release() } catch (e: Exception) { Log.e("WebRtcClient", "Failed to release audioDeviceModule", e) }
         audioDeviceModule = null
-        
-        try { rootEglBase?.release() } catch (e: Exception) { Log.e("WebRtcClient", "Failed to release rootEglBase", e) }
-        rootEglBase = null
     }
 
     fun removePeerConnection(peerId: String) {
         remoteDescriptionSet.remove(peerId)
         pendingIceCandidates.remove(peerId)
+        lastPacketsLost.remove(peerId)
+        lastPacketsReceived.remove(peerId)
         val pc = peerConnections.remove(peerId)
         try {
             pc?.close()
@@ -429,22 +459,18 @@ class WebRtcClient(
             Log.e("WebRtcClient", "Error removing PeerConnection for $peerId", e)
         }
         Log.d("WebRtcClient", "Peer connection removed for $peerId")
-        
-        if (peerConnections.isEmpty()) {
-            Log.d("WebRtcClient", "All peers disconnected. Local audio track remains alive for future connections.")
-        }
     }
 
     fun applyAudioSettingsToActiveConnections() {
-        Log.d("WebRtcClient", "Applying settings: Bitrate=$opusBitrateBps DTX=$opusDtxEnabled")
+        val clampedBitrate = opusBitrateBps.coerceAtLeast(8000)
+        Log.d("WebRtcClient", "Applying settings: Bitrate=$clampedBitrate DTX=$opusDtxEnabled")
         for (pc in peerConnections.values) {
-            val senders = pc.senders
-            for (sender in senders) {
+            for (sender in pc.senders) {
                 if (sender.track()?.kind() == "audio") {
                     val parameters = sender.parameters
                     if (parameters != null) {
                         for (encoding in parameters.encodings) {
-                            encoding.maxBitrateBps = opusBitrateBps
+                            encoding.maxBitrateBps = clampedBitrate
                         }
                         sender.parameters = parameters
                     }
@@ -455,27 +481,26 @@ class WebRtcClient(
 
     fun updateAudioConstraints(nsEnabled: Boolean, aecEnabled: Boolean) {
         val factory = peerConnectionFactory ?: return
-        Log.d("WebRtcClient", "Re-creating local audio track with NS=$nsEnabled, AEC=$aecEnabled")
-        
+        Log.d("WebRtcClient", "Updating local audio constraints NS=$nsEnabled, AEC=$aecEnabled")
+
         val oldTrack = localAudioTrack
         val oldSource = localAudioSource
-        
+
         val audioConstraints = MediaConstraints().apply {
             mandatory.add(MediaConstraints.KeyValuePair("googEchoCancellation", aecEnabled.toString()))
             mandatory.add(MediaConstraints.KeyValuePair("googNoiseSuppression", nsEnabled.toString()))
             mandatory.add(MediaConstraints.KeyValuePair("googAutoGainControl", "true"))
             mandatory.add(MediaConstraints.KeyValuePair("googHighpassFilter", "true"))
         }
-        
+
         val newSource = factory.createAudioSource(audioConstraints)
         val newTrack = factory.createAudioTrack("LOCAL_AUDIO_TRACK", newSource)
         val wasEnabled = oldTrack?.enabled() ?: true
         newTrack.setEnabled(wasEnabled)
-        
+
         localAudioSource = newSource
         localAudioTrack = newTrack
-        
-        // Update track on all peer connection senders
+
         for (pc in peerConnections.values) {
             for (sender in pc.senders) {
                 if (sender.track()?.kind() == "audio") {
@@ -483,8 +508,7 @@ class WebRtcClient(
                 }
             }
         }
-        
-        // Clean up old track and source safely
+
         try {
             oldTrack?.setEnabled(false)
             oldTrack?.dispose()
@@ -498,25 +522,33 @@ class WebRtcClient(
         }
     }
 
-    private val lastPacketsLost = ConcurrentHashMap<String, Long>()
-    private val lastPacketsReceived = ConcurrentHashMap<String, Long>()
-
-    fun getPeerConnectionQuality(peerId: String, callback: (rttMs: Double?, packetLossRate: Float?, hasTraffic: Boolean) -> Unit) {
+    fun getPeerConnectionQuality(
+        peerId: String,
+        callback: (rttMs: Double?, packetLossRate: Float?, hasTraffic: Boolean) -> Unit
+    ) {
         val pc = peerConnections[peerId]
         if (pc == null) {
             callback(null, null, false)
             return
         }
         pc.getStats { report ->
-            var rtt: Double? = null
+            var nominatedRtt: Double? = null
+            var succeededRtt: Double? = null
             var packetsReceived: Long? = null
             var packetsLost: Long? = null
-            
+
             for (stat in report.statsMap.values) {
                 if (stat.type == "candidate-pair") {
+                    val state = stat.members["state"] as? String
+                    val nominated = stat.members["nominated"] as? Boolean ?: false
                     val currentRtt = (stat.members["currentRoundTripTime"] as? Number)?.toDouble()
-                    if (currentRtt != null) {
-                        rtt = currentRtt * 1000.0
+                    if (currentRtt != null && state == "succeeded") {
+                        val ms = currentRtt * 1000.0
+                        if (nominated) {
+                            nominatedRtt = ms
+                        } else if (succeededRtt == null) {
+                            succeededRtt = ms
+                        }
                     }
                 }
                 if (stat.type == "inbound-rtp" && stat.members["kind"] == "audio") {
@@ -526,18 +558,19 @@ class WebRtcClient(
                     if (received != null) packetsReceived = received
                 }
             }
-            
+
+            val rtt = nominatedRtt ?: succeededRtt
             var hasTraffic = false
             val lossRate = if (packetsLost != null && packetsReceived != null) {
                 val lastLost = lastPacketsLost[peerId] ?: 0L
                 val lastReceived = lastPacketsReceived[peerId] ?: 0L
-                
+
                 val deltaLost = (packetsLost - lastLost).coerceAtLeast(0L)
                 val deltaReceived = (packetsReceived - lastReceived).coerceAtLeast(0L)
-                
+
                 lastPacketsLost[peerId] = packetsLost
                 lastPacketsReceived[peerId] = packetsReceived
-                
+
                 val deltaTotal = deltaLost + deltaReceived
                 if (deltaTotal > 0) {
                     hasTraffic = true
@@ -549,6 +582,94 @@ class WebRtcClient(
                 null
             }
             callback(rtt, lossRate, hasTraffic)
+        }
+    }
+
+    companion object {
+        @Volatile
+        private var isGlobalInitDone = false
+
+        private val OPUS_RTPMAP_REGEX = Regex("^a=rtpmap:(\\d+)\\s+opus/48000(?:/\\d+)?$", RegexOption.IGNORE_CASE)
+
+        /**
+         * Safely injects/updates Opus fmtp parameters (`minptime=10`, `useinbandfec=1`, `usedtx`,
+         * `maxaveragebitrate`, `stereo=0`, `maxplaybackrate=48000`) for the dynamically detected
+         * Opus payload type while preserving clean `\r\n` SDP line endings.
+         */
+        internal fun mungeSdpForOpus(sdp: String, opusDtxEnabled: Boolean, opusBitrateBps: Int): String {
+            if (sdp.isEmpty()) return sdp
+            val hadTrailingNewline = sdp.endsWith("\n")
+            val rawLines = sdp.split("\r\n", "\n")
+            val lines = if (hadTrailingNewline && rawLines.lastOrNull()?.isEmpty() == true) {
+                rawLines.dropLast(1).toMutableList()
+            } else {
+                rawLines.toMutableList()
+            }
+
+            var opusPt: String? = null
+            var rtpmapIndex = -1
+            for (i in lines.indices) {
+                val match = OPUS_RTPMAP_REGEX.matchEntire(lines[i].trim())
+                if (match != null) {
+                    opusPt = match.groupValues[1]
+                    rtpmapIndex = i
+                    break
+                }
+            }
+            if (opusPt == null) {
+                return if (hadTrailingNewline) lines.joinToString("\r\n") + "\r\n" else lines.joinToString("\r\n")
+            }
+
+            val dtxVal = if (opusDtxEnabled) "1" else "0"
+            val clampedBitrate = opusBitrateBps.coerceAtLeast(8000).toString()
+            val fmtpPrefix = "a=fmtp:$opusPt "
+
+            val desiredParams = linkedMapOf(
+                "minptime" to "10",
+                "useinbandfec" to "1",
+                "usedtx" to dtxVal,
+                "maxaveragebitrate" to clampedBitrate,
+                "stereo" to "0",
+                "maxplaybackrate" to "48000"
+            )
+
+            var foundFmtp = false
+            for (i in lines.indices) {
+                val trimmed = lines[i].trim()
+                if (trimmed.startsWith(fmtpPrefix)) {
+                    foundFmtp = true
+                    val existingPart = trimmed.substring(fmtpPrefix.length).trim()
+                    val merged = linkedMapOf<String, String>()
+                    if (existingPart.isNotEmpty()) {
+                        for (token in existingPart.split(";")) {
+                            val t = token.trim()
+                            if (t.isEmpty()) continue
+                            val eq = t.indexOf('=')
+                            if (eq > 0) {
+                                merged[t.substring(0, eq).trim()] = t.substring(eq + 1).trim()
+                            } else {
+                                merged[t] = ""
+                            }
+                        }
+                    }
+                    merged.putAll(desiredParams)
+                    val rebuilt = merged.entries.joinToString(";") { (k, v) ->
+                        if (v.isEmpty()) k else "$k=$v"
+                    }
+                    lines[i] = "$fmtpPrefix$rebuilt"
+                }
+            }
+
+            if (!foundFmtp && rtpmapIndex >= 0) {
+                val rebuilt = desiredParams.entries.joinToString(";") { (k, v) -> "$k=$v" }
+                lines.add(rtpmapIndex + 1, "$fmtpPrefix$rebuilt")
+            }
+
+            return if (hadTrailingNewline) {
+                lines.joinToString("\r\n") + "\r\n"
+            } else {
+                lines.joinToString("\r\n")
+            }
         }
     }
 }

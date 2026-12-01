@@ -12,8 +12,8 @@ android {
         applicationId = "dev.hatsthings.proxitap"
         minSdk = 34
         targetSdk = 36
-        versionCode = 5
-        versionName = "3.1.0"
+        versionCode = 6
+        versionName = "3.2.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -65,9 +65,12 @@ android {
 // is always populated in the release App Bundle (.aab) for Google Play Console.
 tasks.matching { it.name == "mergeReleaseNativeLibs" }.configureEach {
     doLast {
-        val sdkDir = android.sdkDirectory
-        val llvmObjcopy = sdkDir.resolve("ndk")
+        val ndkDir = android.ndkDirectory
+        val prebuiltDir = ndkDir.resolve("toolchains/llvm/prebuilt")
+        val searchRoot = if (prebuiltDir.exists()) prebuiltDir else ndkDir
+        val llvmObjcopy = searchRoot
             .walkTopDown()
+            .maxDepth(if (prebuiltDir.exists()) 4 else 6)
             .firstOrNull { it.name == "llvm-objcopy" && it.canExecute() }
         if (llvmObjcopy != null) {
             outputs.files.asFileTree.matching { include("**/*.so") }.forEach { soFile ->

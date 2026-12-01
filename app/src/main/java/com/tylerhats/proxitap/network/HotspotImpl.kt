@@ -3,6 +3,7 @@ package com.tylerhats.proxitap.network
 import android.annotation.SuppressLint
 import android.content.Context
 import android.net.ConnectivityManager
+import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
@@ -14,6 +15,9 @@ import android.os.Looper
 import android.util.Log
 import android.widget.Toast
 import kotlinx.coroutines.suspendCancellableCoroutine
+import java.net.Inet4Address
+import java.net.InetAddress
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
@@ -22,18 +26,34 @@ class HotspotImpl(private val context: Context) : LocalNetworkManager {
     private val wifiManager = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
     private val connectivityManager = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val toastHandler = Handler(Looper.getMainLooper())
+    private val sessionGen = AtomicLong(0)
 
     private var hotspotReservation: WifiManager.LocalOnlyHotspotReservation? = null
     private var peerNetworkCallback: ConnectivityManager.NetworkCallback? = null
+
+    @Volatile
     private var hostIpAddress: String? = null
+    @Volatile
+    private var activePeerNetwork: Network? = null
+    @Volatile
+    private var peerInetAddress: InetAddress? = null
+
+    override var onPeerNetworkAvailable: ((network: Network, hostIp: String, peerAddr: InetAddress?) -> Unit)? = null
+    override var onHostPeerNetworkAvailable: ((peerIp: String, network: Network, peerAddr: InetAddress) -> Unit)? = null
+    override var onHostPeerLost: ((peerIp: String?) -> Unit)? = null
 
     private fun showToast(message: String) {
-        mainHandler.post {
+        toastHandler.post {
             try {
                 Toast.makeText(context.applicationContext, message, Toast.LENGTH_SHORT).show()
-            } catch (e: Exception) {}
+            } catch (_: Exception) {}
         }
     }
+
+    override fun getActiveNetwork(): Network? = activePeerNetwork
+
+    override fun getPeerInetAddress(): InetAddress? = peerInetAddress
 
     @SuppressLint("MissingPermission")
     override suspend fun startHosting(
@@ -44,17 +64,28 @@ class HotspotImpl(private val context: Context) : LocalNetworkManager {
         isGroupVoice: Boolean
     ): String = suspendCancellableCoroutine { continuation ->
         stop()
+        val gen = sessionGen.incrementAndGet()
         var attempt = 0
         val maxAttempts = 3
 
+        continuation.invokeOnCancellation {
+            if (gen == sessionGen.get()) {
+                stop()
+            }
+        }
+
         fun tryStartHotspot() {
-            if (!continuation.isActive) return
+            if (gen != sessionGen.get() || !continuation.isActive) return
             attempt++
             Log.d("HotspotImpl", "Starting LocalOnlyHotspot (attempt $attempt/$maxAttempts)...")
             try {
                 wifiManager.startLocalOnlyHotspot(object : WifiManager.LocalOnlyHotspotCallback() {
                     override fun onStarted(reservation: WifiManager.LocalOnlyHotspotReservation?) {
                         super.onStarted(reservation)
+                        if (gen != sessionGen.get()) {
+                            try { reservation?.close() } catch (_: Exception) {}
+                            return
+                        }
                         hotspotReservation = reservation
 
                         val config = reservation?.softApConfiguration
@@ -69,7 +100,7 @@ class HotspotImpl(private val context: Context) : LocalNetworkManager {
                             }
                         } else if (attempt < maxAttempts && continuation.isActive) {
                             showToast("Hotspot credentials incomplete, retrying ($attempt/$maxAttempts)...")
-                            try { reservation?.close() } catch (e: Exception) {}
+                            try { reservation?.close() } catch (_: Exception) {}
                             mainHandler.postDelayed({ tryStartHotspot() }, 700L)
                         } else if (continuation.isActive) {
                             continuation.resumeWithException(Exception("Failed to retrieve Hotspot credentials"))
@@ -78,6 +109,7 @@ class HotspotImpl(private val context: Context) : LocalNetworkManager {
 
                     override fun onFailed(reason: Int) {
                         super.onFailed(reason)
+                        if (gen != sessionGen.get()) return
                         Log.e("HotspotImpl", "Failed to start hotspot. Reason: $reason (attempt $attempt)")
                         if (attempt < maxAttempts && continuation.isActive) {
                             showToast("Hotspot busy, retrying setup ($attempt/$maxAttempts)...")
@@ -94,7 +126,7 @@ class HotspotImpl(private val context: Context) : LocalNetworkManager {
                 if (continuation.isActive) continuation.resumeWithException(e)
             } catch (e: Exception) {
                 Log.e("HotspotImpl", "Exception starting hotspot", e)
-                if (attempt < maxAttempts && continuation.isActive) {
+                if (attempt < maxAttempts && gen == sessionGen.get() && continuation.isActive) {
                     showToast("Hotspot error, retrying ($attempt/$maxAttempts)...")
                     mainHandler.postDelayed({ tryStartHotspot() }, 800L)
                 } else if (continuation.isActive) {
@@ -112,25 +144,54 @@ class HotspotImpl(private val context: Context) : LocalNetworkManager {
 
     override fun stop() {
         Log.d("HotspotImpl", "Stopping Hotspot/Network...")
-        try {
-            hotspotReservation?.close()
-        } catch (e: Exception) {}
+        sessionGen.incrementAndGet()
+        mainHandler.removeCallbacksAndMessages(null)
+
+        try { hotspotReservation?.close() } catch (_: Exception) {}
         hotspotReservation = null
 
         peerNetworkCallback?.let {
-            try {
-                connectivityManager.unregisterNetworkCallback(it)
-            } catch (e: Exception) {}
+            try { connectivityManager.unregisterNetworkCallback(it) } catch (_: Exception) {}
         }
         peerNetworkCallback = null
-        try {
-            connectivityManager.bindProcessToNetwork(null)
-        } catch (e: Exception) {}
+        try { connectivityManager.bindProcessToNetwork(null) } catch (_: Exception) {}
         hostIpAddress = null
+        activePeerNetwork = null
+        peerInetAddress = null
+    }
+
+    private fun extractHostIpv4(linkProperties: LinkProperties): String? {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            linkProperties.dhcpServerAddress?.hostAddress?.let { return it }
+        }
+        for (route in linkProperties.routes) {
+            if (route.isDefaultRoute && route.gateway != null) {
+                return route.gateway?.hostAddress
+            }
+        }
+        for (route in linkProperties.routes) {
+            val gw = route.gateway
+            if (gw is Inet4Address && !gw.isAnyLocalAddress) {
+                return gw.hostAddress
+            }
+        }
+        // Fallback: infer local-only hotspot AP address (<subnet>.1) from client IPv4 address
+        for (linkAddr in linkProperties.linkAddresses) {
+            val addr = linkAddr.address
+            if (addr is Inet4Address) {
+                val bytes = addr.address
+                if (bytes.size == 4) {
+                    bytes[3] = 1
+                    return InetAddress.getByAddress(bytes).hostAddress
+                }
+            }
+        }
+        return null
     }
 
     override suspend fun joinLobby(payload: String, pin: String): Boolean =
         suspendCancellableCoroutine { continuation ->
+            stop()
             if (!payload.startsWith("WIFI:")) {
                 continuation.resumeWithException(Exception("Invalid QR Code payload for Hotspot"))
                 return@suspendCancellableCoroutine
@@ -150,17 +211,24 @@ class HotspotImpl(private val context: Context) : LocalNetworkManager {
                 return@suspendCancellableCoroutine
             }
 
+            val gen = sessionGen.incrementAndGet()
             var attempt = 0
-            val maxAttempts = 3
+            val maxInitialAttempts = 2
             var joinSucceeded = false
 
+            continuation.invokeOnCancellation {
+                if (gen == sessionGen.get()) {
+                    stop()
+                }
+            }
+
             fun attemptJoin() {
-                if (!continuation.isActive && !joinSucceeded) return
+                if (gen != sessionGen.get() || (!continuation.isActive && !joinSucceeded)) return
                 attempt++
-                Log.d("HotspotImpl", "Attempting to join Hotspot SSID: $ssid (attempt $attempt/$maxAttempts)")
+                Log.d("HotspotImpl", "Attempting to join Hotspot SSID: $ssid (attempt $attempt)")
 
                 peerNetworkCallback?.let {
-                    try { connectivityManager.unregisterNetworkCallback(it) } catch (e: Exception) {}
+                    try { connectivityManager.unregisterNetworkCallback(it) } catch (_: Exception) {}
                 }
                 peerNetworkCallback = null
 
@@ -179,11 +247,19 @@ class HotspotImpl(private val context: Context) : LocalNetworkManager {
                     var isAvailable = false
                     var hasIp = false
                     var handled = false
+                    var activeNet: Network? = null
 
                     private fun checkAndResume() {
-                        if (isAvailable && hasIp && !handled) {
+                        if (gen != sessionGen.get()) return
+                        val net = activeNet
+                        val ip = hostIpAddress
+                        if (isAvailable && hasIp && net != null && ip != null && !handled) {
                             handled = true
                             joinSucceeded = true
+                            activePeerNetwork = net
+                            val addr = try { InetAddress.getByName(ip) } catch (_: Exception) { null }
+                            peerInetAddress = addr
+                            onPeerNetworkAvailable?.invoke(net, ip, addr)
                             if (continuation.isActive) {
                                 continuation.resume(true)
                             } else {
@@ -194,56 +270,47 @@ class HotspotImpl(private val context: Context) : LocalNetworkManager {
 
                     override fun onLinkPropertiesChanged(
                         network: Network,
-                        linkProperties: android.net.LinkProperties
+                        linkProperties: LinkProperties
                     ) {
                         super.onLinkPropertiesChanged(network, linkProperties)
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                            val dhcpAddress = linkProperties.dhcpServerAddress?.hostAddress
-                            if (dhcpAddress != null) {
-                                hostIpAddress = dhcpAddress
-                                Log.d("HotspotImpl", "Host IP Discovered via DHCP Server: $hostIpAddress")
-                                hasIp = true
-                                checkAndResume()
-                            }
-                        }
-
-                        if (!hasIp) {
-                            for (route in linkProperties.routes) {
-                                if (route.isDefaultRoute) {
-                                    hostIpAddress = route.gateway?.hostAddress
-                                    Log.d("HotspotImpl", "Discovered Host Gateway IP: $hostIpAddress")
-                                    hasIp = true
-                                    checkAndResume()
-                                    break
-                                }
-                            }
+                        if (gen != sessionGen.get()) return
+                        val discoveredIp = extractHostIpv4(linkProperties)
+                        if (discoveredIp != null) {
+                            hostIpAddress = discoveredIp
+                            Log.d("HotspotImpl", "Host IP Discovered: $hostIpAddress")
+                            hasIp = true
+                            checkAndResume()
                         }
                     }
 
                     override fun onAvailable(network: Network) {
                         super.onAvailable(network)
+                        if (gen != sessionGen.get()) {
+                            try { connectivityManager.unregisterNetworkCallback(this) } catch (_: Exception) {}
+                            return
+                        }
                         Log.d("HotspotImpl", "Peer Hotspot Data Path Established!")
-                        connectivityManager.bindProcessToNetwork(network)
+                        activeNet = network
+                        activePeerNetwork = network
+                        try { connectivityManager.bindProcessToNetwork(network) } catch (_: Exception) {}
                         isAvailable = true
                         checkAndResume()
                     }
 
                     override fun onLost(network: Network) {
                         super.onLost(network)
+                        if (gen != sessionGen.get()) return
                         Log.w("HotspotImpl", "Hotspot Network lost")
-                        try {
-                            connectivityManager.bindProcessToNetwork(null)
-                        } catch (e: Exception) {}
-                        try {
-                            connectivityManager.unregisterNetworkCallback(this)
-                        } catch (e: Exception) {}
+                        activePeerNetwork = null
+                        try { connectivityManager.bindProcessToNetwork(null) } catch (_: Exception) {}
+                        try { connectivityManager.unregisterNetworkCallback(this) } catch (_: Exception) {}
                         if (peerNetworkCallback === this) peerNetworkCallback = null
 
                         if (!joinSucceeded) {
                             if (!handled) {
                                 handled = true
-                                if (attempt < maxAttempts && continuation.isActive) {
-                                    showToast("Hotspot link dropped during setup, retrying ($attempt/$maxAttempts)...")
+                                if (attempt < maxInitialAttempts && continuation.isActive) {
+                                    showToast("Hotspot link dropped during setup, retrying...")
                                     mainHandler.postDelayed({ attemptJoin() }, 700L)
                                 } else if (continuation.isActive) {
                                     continuation.resume(false)
@@ -258,35 +325,35 @@ class HotspotImpl(private val context: Context) : LocalNetworkManager {
 
                     override fun onUnavailable() {
                         super.onUnavailable()
+                        if (gen != sessionGen.get()) return
                         Log.e("HotspotImpl", "Hotspot Network unavailable (attempt $attempt)")
-                        try {
-                            connectivityManager.bindProcessToNetwork(null)
-                        } catch (e: Exception) {}
-                        try {
-                            connectivityManager.unregisterNetworkCallback(this)
-                        } catch (e: Exception) {}
+                        activePeerNetwork = null
+                        try { connectivityManager.bindProcessToNetwork(null) } catch (_: Exception) {}
+                        try { connectivityManager.unregisterNetworkCallback(this) } catch (_: Exception) {}
                         if (peerNetworkCallback === this) peerNetworkCallback = null
 
                         if (!handled) {
                             handled = true
-                            if (attempt < maxAttempts && continuation.isActive) {
-                                showToast("Hotspot connection failed, retrying ($attempt/$maxAttempts)...")
-                                mainHandler.postDelayed({ attemptJoin() }, 700L)
-                            } else if (continuation.isActive) {
-                                continuation.resume(false)
+                            if (!joinSucceeded) {
+                                if (attempt < maxInitialAttempts && continuation.isActive) {
+                                    showToast("Hotspot connection timed out, retrying...")
+                                    mainHandler.postDelayed({ attemptJoin() }, 700L)
+                                } else if (continuation.isActive) {
+                                    continuation.resume(false)
+                                }
+                            } else {
+                                mainHandler.postDelayed({ attemptJoin() }, 1200L)
                             }
                         }
                     }
                 }
 
                 peerNetworkCallback = callback
-                connectivityManager.requestNetwork(request, callback)
+                connectivityManager.requestNetwork(request, callback, mainHandler, 15_000)
             }
 
             attemptJoin()
         }
 
-    override fun getLocalIpAddress(): String? {
-        return hostIpAddress
-    }
+    override fun getLocalIpAddress(): String? = hostIpAddress
 }

@@ -1,35 +1,56 @@
 package com.tylerhats.proxitap
 
-import android.content.Intent
-import android.os.Bundle
 import android.Manifest
+import android.app.Activity
+import android.content.BroadcastReceiver
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.ServiceConnection
 import android.content.pm.PackageManager
+import android.media.AudioManager
+import android.media.projection.MediaProjectionManager
+import android.net.Uri
 import android.os.Build
+import android.os.Bundle
+import android.os.IBinder
+import android.util.Log
+import android.widget.Toast
 import androidx.activity.ComponentActivity
-import androidx.activity.compose.setContent
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
-import androidx.compose.material3.Text
-import androidx.compose.material3.Button
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.ui.unit.dp
-import androidx.compose.ui.Alignment
-import androidx.core.content.ContextCompat
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
+import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
+import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
+import androidx.navigation.navArgument
 import androidx.navigation.navDeepLink
-import com.tylerhats.proxitap.ui.screens.*
-import com.tylerhats.proxitap.ui.theme.ProxiTapTheme
-import kotlinx.coroutines.launch
+import com.tylerhats.proxitap.audio.AudioRoute
+import com.tylerhats.proxitap.audio.CallService
 import com.tylerhats.proxitap.audio.PeerQuality
 import com.tylerhats.proxitap.audio.RawParticipant
+import com.tylerhats.proxitap.network.LocalNetworkManager
+import com.tylerhats.proxitap.ui.screens.*
+import com.tylerhats.proxitap.ui.theme.ProxiTapTheme
+import com.tylerhats.proxitap.util.SecurityUtils
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.withContext
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -49,29 +70,28 @@ class MainActivity : ComponentActivity() {
 
 @Composable
 fun ProxiTapApp() {
-    val context = androidx.compose.ui.platform.LocalContext.current
+    val context = LocalContext.current
     val navController = rememberNavController()
-    var isHost by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(false) }
+    var isHost by rememberSaveable { mutableStateOf(false) }
     var hostQrPayload by remember { mutableStateOf<String?>(null) }
 
-    // Request required permissions on startup
-    val permissionsToRequest = mutableListOf(
-        Manifest.permission.ACCESS_FINE_LOCATION,
-        Manifest.permission.RECORD_AUDIO
-    )
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-        permissionsToRequest.add(Manifest.permission.NEARBY_WIFI_DEVICES)
-        permissionsToRequest.add(Manifest.permission.POST_NOTIFICATIONS)
-    }
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-        permissionsToRequest.add(Manifest.permission.BLUETOOTH_CONNECT)
+    val permissionsToRequest = remember {
+        buildList {
+            add(Manifest.permission.ACCESS_FINE_LOCATION)
+            add(Manifest.permission.RECORD_AUDIO)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                add(Manifest.permission.NEARBY_WIFI_DEVICES)
+                add(Manifest.permission.POST_NOTIFICATIONS)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                add(Manifest.permission.BLUETOOTH_CONNECT)
+            }
+        }
     }
 
     val permissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
-    ) { permissions ->
-        // Handle permission results if needed
-    }
+    ) { _ -> }
 
     LaunchedEffect(Unit) {
         val ungrantedPermissions = permissionsToRequest.filter {
@@ -81,85 +101,86 @@ fun ProxiTapApp() {
             permissionLauncher.launch(ungrantedPermissions.toTypedArray())
         }
     }
-    
-    val mediaProjectionManager = context.getSystemService(android.content.Context.MEDIA_PROJECTION_SERVICE) as android.media.projection.MediaProjectionManager
+
+    val mediaProjectionManager = remember(context) {
+        context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+    }
     var pendingLobbyAction by remember { mutableStateOf<(() -> Unit)?>(null) }
-    var captureIntentData by remember { mutableStateOf<android.content.Intent?>(null) }
+    var captureIntentData by remember { mutableStateOf<Intent?>(null) }
     var captureIntentResult by remember { mutableStateOf(0) }
-    
+
     val screenCaptureLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
-        if (result.resultCode == android.app.Activity.RESULT_OK && result.data != null) {
+        if (result.resultCode == Activity.RESULT_OK && result.data != null) {
             captureIntentData = result.data
             captureIntentResult = result.resultCode
             pendingLobbyAction?.invoke()
         } else {
-            android.widget.Toast.makeText(context, "Permission required for Media Lobby", android.widget.Toast.LENGTH_LONG).show()
+            Toast.makeText(context, "Permission required for Media Lobby", Toast.LENGTH_LONG).show()
         }
         pendingLobbyAction = null
     }
-    
-    // Bind to CallService
-    var callService by remember { mutableStateOf<com.tylerhats.proxitap.audio.CallService?>(null) }
-    
-    // Helper to get active manager based on mode
-    fun getNetworkManager(mode: String?): com.tylerhats.proxitap.network.LocalNetworkManager? {
+
+    var callService by remember { mutableStateOf<CallService?>(null) }
+
+    fun getNetworkManager(mode: String?): LocalNetworkManager? {
         val s = callService ?: return null
         return if (mode == "hotspot") s.hotspotImpl else s.nanImpl
     }
-    
+
     DisposableEffect(context) {
-        val connection = object : android.content.ServiceConnection {
-            override fun onServiceConnected(name: android.content.ComponentName?, service: android.os.IBinder?) {
-                val binder = service as com.tylerhats.proxitap.audio.CallService.LocalBinder
+        val connection = object : ServiceConnection {
+            override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
+                val binder = service as CallService.LocalBinder
                 callService = binder.getService()
             }
-            override fun onServiceDisconnected(name: android.content.ComponentName?) {
+
+            override fun onServiceDisconnected(name: ComponentName?) {
                 callService = null
             }
         }
-        val intent = android.content.Intent(context, com.tylerhats.proxitap.audio.CallService::class.java)
-        context.bindService(intent, connection, android.content.Context.BIND_AUTO_CREATE)
+        val intent = Intent(context, CallService::class.java)
+        context.bindService(intent, connection, Context.BIND_AUTO_CREATE)
         onDispose {
-            context.unbindService(connection)
+            try { context.unbindService(connection) } catch (_: Exception) {}
         }
     }
-    
+
     val discoveredLobbies = remember { mutableStateListOf<DiscoveredLobby>() }
+    val lobbyLastSeen = remember { mutableStateMapOf<String, Long>() }
+
+    // Reusable fallback flows to avoid allocating new StateFlows during Compose recompositions
+    val defaultFalseFlow = remember { MutableStateFlow(false) }
+    val defaultTrueFlow = remember { MutableStateFlow(true) }
+    val defaultEmptyListFlow = remember { MutableStateFlow<List<String>>(emptyList()) }
+    val defaultRawListFlow = remember { MutableStateFlow<List<RawParticipant>>(emptyList()) }
+    val defaultQualityMapFlow = remember { MutableStateFlow<Map<String, PeerQuality>>(emptyMap()) }
+    val defaultStatsMapFlow = remember { MutableStateFlow<Map<String, String>>(emptyMap()) }
+    val defaultRouteFlow = remember { MutableStateFlow(AudioRoute.EARPIECE) }
 
     NavHost(navController = navController, startDestination = "home") {
         composable("home") {
             HomeScreen(
-                onHostClick = { name, pin, useHotspot, isMediaLobby, isBidirectional, requiresProjection -> 
+                onHostClick = { name, pin, useHotspot, isMediaLobby, isBidirectional, requiresProjection ->
                     isHost = true
-                    val safePin = if (pin.isNullOrBlank()) "NONE" else pin
+                    val safeName = Uri.encode(SecurityUtils.sanitizeLobbyName(name))
+                    val safePin = Uri.encode(if (pin.isNullOrBlank()) "NONE" else pin)
                     val startAction = {
-                        navController.navigate("lobby?name=$name&pin=$safePin&hotspot=$useHotspot&media=$isMediaLobby&bidi=$isBidirectional&reqProj=$requiresProjection")
+                        navController.navigate(
+                            "lobby?name=$safeName&pin=$safePin&hotspot=$useHotspot&media=$isMediaLobby&bidi=$isBidirectional&reqProj=$requiresProjection"
+                        )
                     }
                     if (requiresProjection) {
                         pendingLobbyAction = startAction
                         screenCaptureLauncher.launch(mediaProjectionManager.createScreenCaptureIntent())
                     } else {
-                        // For Group Voice (isMediaLobby=true, requiresProjection=false) 
-                        // and Direct Voice (isMediaLobby=false, requiresProjection=false)
-                        val serviceIntent = android.content.Intent(context, com.tylerhats.proxitap.audio.CallService::class.java).apply {
-                            putExtra("isMediaLobby", isMediaLobby)
-                            putExtra("isBidirectional", isBidirectional)
-                            putExtra("isGroupVoice", isMediaLobby && !requiresProjection)
-                            putExtra("requiresProjection", false)
-                        }
-                        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
-                            context.startForegroundService(serviceIntent)
-                        } else {
-                            context.startService(serviceIntent)
-                        }
                         startAction()
                     }
                 },
-                onJoinClick = { 
+                onJoinClick = {
                     isHost = false
-                    navController.navigate("scanner") 
+                    navController.navigate("scanner")
                 },
                 onSearchAreaClick = {
                     isHost = false
@@ -167,20 +188,32 @@ fun ProxiTapApp() {
                 }
             )
         }
+
         composable("serverList") {
             LaunchedEffect(callService) {
-                if (callService != null) {
-                    while (true) {
-                        discoveredLobbies.clear()
-                        callService?.nanImpl?.discoverLobbies { name, isProtected, isMedia, isBidi, fullPayload ->
-                            val existingIndex = discoveredLobbies.indexOfFirst { it.name == name }
-                            if (existingIndex != -1) {
-                                discoveredLobbies[existingIndex] = DiscoveredLobby(name, isProtected, isMedia, isBidi, fullPayload)
-                            } else {
-                                discoveredLobbies.add(DiscoveredLobby(name, isProtected, isMedia, isBidi, fullPayload))
-                            }
-                        }
-                        kotlinx.coroutines.delay(10000)
+                val svc = callService ?: return@LaunchedEffect
+                discoveredLobbies.clear()
+                lobbyLastSeen.clear()
+                svc.nanImpl.discoverLobbies { name, isProtected, isMedia, isBidi, fullPayload ->
+                    val parts = fullPayload.split("|")
+                    val sessionKey = parts.getOrNull(2)?.takeIf { it.isNotEmpty() } ?: fullPayload
+                    lobbyLastSeen[sessionKey] = System.currentTimeMillis()
+                    val item = DiscoveredLobby(name, isProtected, isMedia, isBidi, fullPayload)
+                    val existingIndex = discoveredLobbies.indexOfFirst {
+                        (it.payload.split("|").getOrNull(2)?.takeIf { sid -> sid.isNotEmpty() } ?: it.payload) == sessionKey
+                    }
+                    if (existingIndex != -1) {
+                        discoveredLobbies[existingIndex] = item
+                    } else {
+                        discoveredLobbies.add(item)
+                    }
+                }
+                while (true) {
+                    delay(4000L)
+                    val cutoff = System.currentTimeMillis() - 12_000L
+                    discoveredLobbies.removeAll { lobby ->
+                        val key = lobby.payload.split("|").getOrNull(2)?.takeIf { it.isNotEmpty() } ?: lobby.payload
+                        (lobbyLastSeen[key] ?: 0L) < cutoff
                     }
                 }
             }
@@ -193,11 +226,13 @@ fun ProxiTapApp() {
                 discoveredLobbies = discoveredLobbies,
                 onLobbyClick = { lobby, pinInput ->
                     callService?.nanImpl?.stopDiscovery()
-                    val encoded = java.net.URLEncoder.encode(lobby.payload, "UTF-8")
-                    val safePin = if (pinInput.isBlank()) "NONE" else pinInput
+                    val encodedService = Uri.encode(lobby.payload)
+                    val safePin = Uri.encode(if (pinInput.isBlank()) "NONE" else pinInput)
                     val parts = lobby.payload.split("|")
                     val groupVoiceEnabled = if (parts.size >= 6) parts[5] == "1" else false
-                    navController.navigate("call?mode=nan&service=$encoded&media=${lobby.isMedia}&bidi=${lobby.isBidi}&pin=$safePin&groupVoice=$groupVoiceEnabled")
+                    navController.navigate(
+                        "call?mode=nan&service=$encodedService&media=${lobby.isMedia}&bidi=${lobby.isBidi}&pin=$safePin&groupVoice=$groupVoiceEnabled&protected=${lobby.isProtected}"
+                    )
                 },
                 onBackClick = {
                     callService?.nanImpl?.stopDiscovery()
@@ -205,15 +240,16 @@ fun ProxiTapApp() {
                 }
             )
         }
+
         composable(
             route = "lobby?name={name}&pin={pin}&hotspot={hotspot}&media={media}&bidi={bidi}&reqProj={reqProj}",
             arguments = listOf(
-                androidx.navigation.navArgument("name") { defaultValue = "ProxiTap_Lobby" },
-                androidx.navigation.navArgument("pin") { defaultValue = "" },
-                androidx.navigation.navArgument("hotspot") { defaultValue = "false" },
-                androidx.navigation.navArgument("media") { defaultValue = "false" },
-                androidx.navigation.navArgument("bidi") { defaultValue = "false" },
-                androidx.navigation.navArgument("reqProj") { defaultValue = "false" }
+                navArgument("name") { defaultValue = "ProxiTap_Lobby" },
+                navArgument("pin") { defaultValue = "" },
+                navArgument("hotspot") { defaultValue = "false" },
+                navArgument("media") { defaultValue = "false" },
+                navArgument("bidi") { defaultValue = "false" },
+                navArgument("reqProj") { defaultValue = "false" }
             )
         ) { backStackEntry ->
             val name = backStackEntry.arguments?.getString("name") ?: "ProxiTap_Lobby"
@@ -226,57 +262,75 @@ fun ProxiTapApp() {
             val isGroupVoice = isMediaLobby && !requiresProjection
             val modeStr = if (useHotspot) "hotspot" else "nan"
             val activeManager = getNetworkManager(modeStr)
-            
+
+            BackHandler {
+                hostQrPayload = null
+                captureIntentData = null
+                captureIntentResult = 0
+                callService?.endCall()
+                navController.popBackStack()
+            }
+
             var servicePayload by remember { mutableStateOf<String?>(null) }
             var hostNetworkReady by remember { mutableStateOf(false) }
-            
+
             LaunchedEffect(name, pin, activeManager) {
-                if (activeManager != null) {
+                if (activeManager != null && !hostNetworkReady) {
                     try {
                         servicePayload = activeManager.startHosting(name, pin, isMediaLobby, isBidirectional, isGroupVoice)
                         hostNetworkReady = true
                     } catch (e: Exception) {
-                        android.util.Log.e("MainActivity", "Failed to start hosting", e)
-                        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
-                            android.widget.Toast.makeText(
+                        Log.e("MainActivity", "Failed to start hosting", e)
+                        withContext(Dispatchers.Main) {
+                            Toast.makeText(
                                 context,
                                 "Unable to start lobby: ${e.message ?: "Network unavailable"}",
-                                android.widget.Toast.LENGTH_LONG
+                                Toast.LENGTH_LONG
                             ).show()
+                            captureIntentData = null
+                            captureIntentResult = 0
+                            callService?.endCall()
                             navController.popBackStack()
                         }
                     }
                 }
             }
 
-            val hasJoined by (callService?.hasJoined ?: kotlinx.coroutines.flow.MutableStateFlow(false)).collectAsState()
+            val hasJoined by (callService?.hasJoined ?: defaultFalseFlow).collectAsState()
 
             LaunchedEffect(hostNetworkReady, callService, hasJoined) {
-                if (hostNetworkReady && callService != null && !hasJoined) {
-                    val intent = android.content.Intent(context, com.tylerhats.proxitap.audio.CallService::class.java)
-                    intent.putExtra("isMediaLobby", isMediaLobby)
-                    intent.putExtra("isBidirectional", isBidirectional)
-                    intent.putExtra("isGroupVoice", isGroupVoice)
-                    intent.putExtra("requiresProjection", requiresProjection)
-                    if (isMediaLobby && requiresProjection && captureIntentData != null) {
-                        intent.putExtra("media_projection_data", captureIntentData)
-                        intent.putExtra("media_projection_result", captureIntentResult)
+                val svc = callService
+                if (hostNetworkReady && svc != null && !hasJoined) {
+                    val intent = Intent(context, CallService::class.java).apply {
+                        putExtra("isMediaLobby", isMediaLobby)
+                        putExtra("isBidirectional", isBidirectional)
+                        putExtra("isGroupVoice", isGroupVoice)
+                        putExtra("requiresProjection", requiresProjection)
+                        if (isMediaLobby && requiresProjection && captureIntentData != null) {
+                            putExtra("media_projection_data", captureIntentData)
+                            putExtra("media_projection_result", captureIntentResult)
+                        }
                     }
-                    if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+                    // Consume single-use MediaProjection grant immediately after handing to CallService
+                    captureIntentData = null
+                    captureIntentResult = 0
+
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                         context.startForegroundService(intent)
                     } else {
                         context.startService(intent)
                     }
-                    callService?.setHasJoined(true)
-                    callService?.startHostSignaling()
+                    svc.setHasJoined(true)
+                    val sid = if (modeStr == "nan") svc.nanImpl.currentSessionId else ""
+                    svc.startHostSignaling(mode = modeStr, pin = pin, sessionId = sid)
                 }
             }
 
-            val finalPayload = remember(servicePayload) {
+            val finalPayload = remember(servicePayload, pin) {
                 servicePayload?.let { payload ->
                     val cleanPayload = payload.removePrefix("PROXI:NAN:S:").removePrefix("WIFI:T:WPA;S:")
-                    val encodedPayload = java.net.URLEncoder.encode(cleanPayload, "UTF-8")
-                    "https://pt.htsth.app/join?mode=$modeStr&service=$encodedPayload&media=$isMediaLobby&bidi=$isBidirectional&groupVoice=$isGroupVoice"
+                    val encodedPayload = Uri.encode(cleanPayload)
+                    "https://pt.htsth.app/join?mode=$modeStr&service=$encodedPayload&media=$isMediaLobby&bidi=$isBidirectional&groupVoice=$isGroupVoice&protected=${pin.isNotBlank()}"
                 }
             }
 
@@ -285,8 +339,8 @@ fun ProxiTapApp() {
             LaunchedEffect(finalPayload) {
                 if (finalPayload != null) {
                     hostQrPayload = finalPayload
-                    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                        qrBitmap = com.tylerhats.proxitap.ui.screens.generateQrCode(finalPayload, 300)
+                    withContext(Dispatchers.IO) {
+                        qrBitmap = generateQrCode(finalPayload, 300)
                     }
                 } else {
                     qrBitmap = null
@@ -297,33 +351,34 @@ fun ProxiTapApp() {
                 LobbyScreen(
                     qrPayload = finalPayload,
                     qrBitmap = qrBitmap,
-                    onStartCallClick = { 
-                        navController.navigate("call?mode=$modeStr&media=$isMediaLobby&bidi=$isBidirectional&groupVoice=$isGroupVoice") 
+                    onStartCallClick = {
+                        navController.navigate("call?mode=$modeStr&media=$isMediaLobby&bidi=$isBidirectional&groupVoice=$isGroupVoice")
                     }
                 )
             } else {
-                androidx.compose.foundation.layout.Box(
+                Box(
                     modifier = Modifier.fillMaxSize(),
-                    contentAlignment = androidx.compose.ui.Alignment.Center
+                    contentAlignment = Alignment.Center
                 ) {
-                    androidx.compose.material3.CircularProgressIndicator()
+                    CircularProgressIndicator()
                 }
             }
         }
+
         composable("scanner") {
             ScannerScreen(
-                onQrCodeScanned = { url -> 
-                    // Use Uri.parse to properly trigger the deep link resolution
+                onQrCodeScanned = { url ->
                     try {
-                        val uri = android.net.Uri.parse(url)
+                        val uri = Uri.parse(url)
                         navController.navigate(uri)
                     } catch (e: Exception) {
-                        android.util.Log.e("MainActivity", "Failed to parse QR URL", e)
+                        Log.e("MainActivity", "Failed to parse QR URL", e)
                     }
                 },
                 onCancelClick = { navController.popBackStack() }
             )
         }
+
         composable("qr?payload={payload}") { backStackEntry ->
             val payload = backStackEntry.arguments?.getString("payload")
             LobbyScreen(
@@ -332,207 +387,340 @@ fun ProxiTapApp() {
                 onStartCallClick = { navController.popBackStack() }
             )
         }
+
         composable(
-            route = "call?mode={mode}&service={service}&pin={pin}&media={media}&bidi={bidi}&groupVoice={groupVoice}",
-            deepLinks = listOf(navDeepLink { uriPattern = "https://pt.htsth.app/join?mode={mode}&service={service}&pin={pin}&media={media}&bidi={bidi}&groupVoice={groupVoice}" })
+            route = "call?mode={mode}&service={service}&pin={pin}&media={media}&bidi={bidi}&groupVoice={groupVoice}&protected={protected}",
+            arguments = listOf(
+                navArgument("mode") { type = NavType.StringType; defaultValue = "nan" },
+                navArgument("service") { type = NavType.StringType; nullable = true; defaultValue = null },
+                navArgument("pin") { type = NavType.StringType; defaultValue = "" },
+                navArgument("media") { type = NavType.StringType; defaultValue = "false" },
+                navArgument("bidi") { type = NavType.StringType; defaultValue = "false" },
+                navArgument("groupVoice") { type = NavType.StringType; defaultValue = "false" },
+                navArgument("protected") { type = NavType.StringType; defaultValue = "false" }
+            ),
+            deepLinks = listOf(
+                navDeepLink {
+                    uriPattern = "https://pt.htsth.app/join?mode={mode}&service={service}&pin={pin}&media={media}&bidi={bidi}&groupVoice={groupVoice}&protected={protected}"
+                },
+                navDeepLink {
+                    uriPattern = "https://pt.htsth.app/join?mode={mode}&service={service}&media={media}&bidi={bidi}&groupVoice={groupVoice}&protected={protected}"
+                },
+                navDeepLink {
+                    uriPattern = "https://pt.htsth.app/join?mode={mode}&service={service}&media={media}&bidi={bidi}&groupVoice={groupVoice}"
+                }
+            )
         ) { backStackEntry ->
             val service = backStackEntry.arguments?.getString("service")
             val mode = backStackEntry.arguments?.getString("mode") ?: "nan"
             val isMediaLobby = backStackEntry.arguments?.getString("media") == "true"
             val isBidirectional = backStackEntry.arguments?.getString("bidi") == "true"
             val isGroupVoice = backStackEntry.arguments?.getString("groupVoice") == "true"
+            val protectedArg = backStackEntry.arguments?.getString("protected") == "true"
             val pinArg = backStackEntry.arguments?.getString("pin") ?: ""
-            val pin = if (pinArg == "NONE") "" else pinArg
+            val initialPin = if (pinArg == "NONE") "" else pinArg
             val activeManager = getNetworkManager(mode)
-            
+
             val isDeepLinkJoin = service != null
             if (isDeepLinkJoin) isHost = false
 
-            var isJoiningLobby by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(isDeepLinkJoin) }
-            val hasJoined by (callService?.hasJoined ?: kotlinx.coroutines.flow.MutableStateFlow(false)).collectAsState()
-            
-            val isConnecting by (callService?.isConnecting ?: kotlinx.coroutines.flow.MutableStateFlow(isDeepLinkJoin)).collectAsState()
-            val isReconnecting by (callService?.isReconnecting ?: kotlinx.coroutines.flow.MutableStateFlow(false)).collectAsState()
-            
-            var showPeerMediaProjectionPrompt by remember { 
-                mutableStateOf(isDeepLinkJoin && isMediaLobby && isBidirectional && !isGroupVoice && captureIntentData == null) 
+            val nanIsProtected = mode == "nan" && service?.split("|")?.getOrNull(1) == "1"
+            val isLobbyProtected = protectedArg || nanIsProtected
+
+            var enteredPin by rememberSaveable(service) { mutableStateOf(initialPin) }
+            var showPinPrompt by rememberSaveable(service) {
+                mutableStateOf(isDeepLinkJoin && isLobbyProtected && initialPin.isBlank())
+            }
+            var pinInputField by remember { mutableStateOf("") }
+
+            var isJoiningLobby by rememberSaveable(service) { mutableStateOf(isDeepLinkJoin) }
+            val hasJoined by (callService?.hasJoined ?: defaultFalseFlow).collectAsState()
+            val isConnecting by (callService?.isConnecting ?: defaultTrueFlow).collectAsState()
+            val isReconnecting by (callService?.isReconnecting ?: defaultFalseFlow).collectAsState()
+
+            var showPeerMediaProjectionPrompt by remember(service) {
+                mutableStateOf(isDeepLinkJoin && isMediaLobby && isBidirectional && !isGroupVoice && captureIntentData == null)
             }
 
-            LaunchedEffect(service, activeManager, hasJoined, showPeerMediaProjectionPrompt) {
-                if (isDeepLinkJoin && service != null && activeManager != null && !hasJoined && !showPeerMediaProjectionPrompt) {
-                    val joinAction = suspend {
-                        try {
-                            val prefix = if (mode == "hotspot") "WIFI:T:WPA;S:" else "PROXI:NAN:S:"
-                            val payload = "$prefix$service"
-                            val joined = activeManager.joinLobby(payload, pin)
-                            
-                            if (joined) {
-                                val intent = android.content.Intent(context, com.tylerhats.proxitap.audio.CallService::class.java)
-                                intent.putExtra("isMediaLobby", isMediaLobby)
-                                intent.putExtra("isBidirectional", isBidirectional)
-                                intent.putExtra("isGroupVoice", isGroupVoice)
-                                val requiresProj = isMediaLobby && !isGroupVoice
-                                intent.putExtra("requiresProjection", requiresProj)
+            LaunchedEffect(service, activeManager, hasJoined, showPinPrompt, showPeerMediaProjectionPrompt) {
+                if (service != null && activeManager != null && !hasJoined && !showPinPrompt && !showPeerMediaProjectionPrompt) {
+                    try {
+                        val prefix = if (mode == "hotspot") "WIFI:T:WPA;S:" else "PROXI:NAN:S:"
+                        val payload = "$prefix$service"
+                        val joined = activeManager.joinLobby(payload, enteredPin)
+
+                        if (joined) {
+                            val requiresProj = isMediaLobby && isBidirectional && !isGroupVoice && captureIntentData != null
+                            val intent = Intent(context, CallService::class.java).apply {
+                                putExtra("isMediaLobby", isMediaLobby)
+                                putExtra("isBidirectional", isBidirectional)
+                                putExtra("isGroupVoice", isGroupVoice)
+                                putExtra("requiresProjection", requiresProj)
                                 if (requiresProj && captureIntentData != null) {
-                                    intent.putExtra("media_projection_data", captureIntentData)
-                                    intent.putExtra("media_projection_result", captureIntentResult)
-                                }
-                                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
-                                    context.startForegroundService(intent)
-                                } else {
-                                    context.startService(intent)
-                                }
-                                isJoiningLobby = false
-                            } else {
-                                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
-                                    android.widget.Toast.makeText(context, "Failed to connect. Incorrect PIN or Host unavailable.", android.widget.Toast.LENGTH_LONG).show()
-                                    navController.popBackStack()
+                                    putExtra("media_projection_data", captureIntentData)
+                                    putExtra("media_projection_result", captureIntentResult)
                                 }
                             }
-                        } catch (e: Exception) {
-                            android.util.Log.e("MainActivity", "Failed to join lobby", e)
-                            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
-                                android.widget.Toast.makeText(context, "Error connecting to lobby.", android.widget.Toast.LENGTH_LONG).show()
-                                navController.popBackStack()
+                            captureIntentData = null
+                            captureIntentResult = 0
+
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                                context.startForegroundService(intent)
+                            } else {
+                                context.startService(intent)
+                            }
+                            isJoiningLobby = false
+                        } else {
+                            captureIntentData = null
+                            captureIntentResult = 0
+                            withContext(Dispatchers.Main) {
+                                Toast.makeText(context, "Failed to connect. Incorrect PIN or Host unavailable.", Toast.LENGTH_LONG).show()
+                                callService?.endCall()
+                                navController.navigate("home") {
+                                    popUpTo("home") { inclusive = true }
+                                }
+                            }
+                        }
+                    } catch (e: Exception) {
+                        Log.e("MainActivity", "Failed to join lobby", e)
+                        captureIntentData = null
+                        captureIntentResult = 0
+                        withContext(Dispatchers.Main) {
+                            Toast.makeText(context, "Error connecting to lobby.", Toast.LENGTH_LONG).show()
+                            callService?.endCall()
+                            navController.navigate("home") {
+                                popUpTo("home") { inclusive = true }
                             }
                         }
                     }
-                    
-                    joinAction()
                 }
             }
 
             LaunchedEffect(isJoiningLobby, callService, hasJoined) {
-                if (!isJoiningLobby && !isHost && callService != null && !hasJoined) {
+                val svc = callService
+                if (!isJoiningLobby && !isHost && svc != null && !hasJoined) {
                     val hostIp = getNetworkManager(mode)?.getLocalIpAddress()
                     if (hostIp != null) {
-                        callService?.setHasJoined(true)
-                        // Pass IPv6 address in brackets if it is IPv6
+                        svc.setHasJoined(true)
                         val formattedIp = if (hostIp.contains(":")) "[$hostIp]" else hostIp
-                        callService?.startPeerSignaling(formattedIp)
+                        val guestSid = if (mode == "nan" && service != null) {
+                            service.split("|").getOrNull(2) ?: ""
+                        } else {
+                            ""
+                        }
+                        svc.startPeerSignaling(
+                            mode = mode,
+                            hostIp = formattedIp,
+                            pin = enteredPin,
+                            sessionId = guestSid
+                        )
                     }
                 }
             }
 
-            // Distance tracking is removed
-
             DisposableEffect(context) {
-                val activity = context as? android.app.Activity
+                val activity = context as? Activity
                 if (activity != null) {
                     val isVoiceStream = !isMediaLobby || isGroupVoice
                     activity.volumeControlStream = if (isVoiceStream) {
-                        android.media.AudioManager.STREAM_VOICE_CALL
+                        AudioManager.STREAM_VOICE_CALL
                     } else {
-                        android.media.AudioManager.STREAM_MUSIC
+                        AudioManager.STREAM_MUSIC
                     }
                 }
-                
-                val receiver = object : android.content.BroadcastReceiver() {
-                    override fun onReceive(c: android.content.Context?, intent: android.content.Intent?) {
+
+                val receiver = object : BroadcastReceiver() {
+                    override fun onReceive(c: Context?, intent: Intent?) {
                         if (intent?.action == "com.tylerhats.proxitap.CALL_ENDED") {
-                            (context as? android.app.Activity)?.finishAffinity()
+                            hostQrPayload = null
+                            captureIntentData = null
+                            captureIntentResult = 0
+                            navController.navigate("home") {
+                                popUpTo("home") { inclusive = true }
+                            }
                         }
                     }
                 }
-                val filter = android.content.IntentFilter("com.tylerhats.proxitap.CALL_ENDED")
-                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
-                    context.registerReceiver(receiver, filter, android.content.Context.RECEIVER_NOT_EXPORTED)
+                val filter = IntentFilter("com.tylerhats.proxitap.CALL_ENDED")
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    context.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
                 } else {
                     context.registerReceiver(receiver, filter)
                 }
                 onDispose {
-                    context.unregisterReceiver(receiver)
-                    activity?.volumeControlStream = android.media.AudioManager.USE_DEFAULT_STREAM_TYPE
+                    try { context.unregisterReceiver(receiver) } catch (_: Exception) {}
+                    activity?.volumeControlStream = AudioManager.USE_DEFAULT_STREAM_TYPE
                 }
             }
 
-            val isSpeaking by callService?.isSpeaking?.collectAsState() ?: remember { mutableStateOf(false) }
-            val isMuted by callService?.isMuted?.collectAsState() ?: remember { mutableStateOf(false) }
-            val audioRoute by (callService?.audioRoute ?: kotlinx.coroutines.flow.MutableStateFlow(com.tylerhats.proxitap.audio.AudioRoute.EARPIECE)).collectAsState()
-            val participants by (callService?.participants ?: kotlinx.coroutines.flow.MutableStateFlow(emptyList())).collectAsState()
-            val stats by (callService?.connectionStats ?: kotlinx.coroutines.flow.MutableStateFlow(emptyMap())).collectAsState()
-            val peerQualities by (callService?.peerQualities ?: kotlinx.coroutines.flow.MutableStateFlow(emptyMap())).collectAsState()
-            val rawParticipants by (callService?.rawParticipants ?: kotlinx.coroutines.flow.MutableStateFlow(emptyList())).collectAsState()
-            
-            val isActualHost = callService?.isHostSignaling ?: isHost
-            
-            if (showPeerMediaProjectionPrompt) {
-                androidx.compose.foundation.layout.Box(
-                    modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).padding(24.dp),
-                    contentAlignment = androidx.compose.ui.Alignment.Center
-                ) {
-                    androidx.compose.foundation.layout.Column(horizontalAlignment = androidx.compose.ui.Alignment.CenterHorizontally) {
-                        Text("Bidirectional Media Sharing", style = MaterialTheme.typography.headlineMedium, color = MaterialTheme.colorScheme.primary)
-                        Spacer(modifier = Modifier.height(16.dp))
-                        Text(
-                            "This lobby is configured for Bidirectional Media Sharing, meaning you will share your device's system audio while listening to others.\n\nTo join, please grant screen/audio capture permission.",
-                            style = MaterialTheme.typography.bodyMedium,
-                            textAlign = androidx.compose.ui.text.style.TextAlign.Center
-                        )
-                        Spacer(modifier = Modifier.height(32.dp))
-                        Button(
-                            onClick = {
-                                pendingLobbyAction = {
-                                    showPeerMediaProjectionPrompt = false
-                                }
-                                screenCaptureLauncher.launch(mediaProjectionManager.createScreenCaptureIntent())
-                            },
-                            modifier = Modifier.fillMaxWidth().height(56.dp)
-                        ) {
-                            Text("Grant Permission & Join")
-                        }
-                        Spacer(modifier = Modifier.height(16.dp))
-                        OutlinedButton(
-                            onClick = { navController.popBackStack() },
-                            modifier = Modifier.fillMaxWidth().height(56.dp)
-                        ) {
-                            Text("Cancel")
-                        }
-                    }
-                }
-            } else {
-                CallScreen(
-                    isHost = isActualHost,
-                    isMuted = isMuted,
-                    isSpeaking = isSpeaking,
-                    isConnecting = isConnecting,
-                    isReconnecting = isReconnecting,
-                    isMediaLobby = isMediaLobby,
-                    isGroupVoice = callService?.isGroupVoice ?: isGroupVoice,
-                    isBidirectional = callService?.isBidirectional ?: isBidirectional,
-                    audioRoute = audioRoute,
-                    participants = participants,
-                    rawParticipants = rawParticipants,
-                    peerQualities = peerQualities,
-                    stats = stats,
-                    onAudioRouteToggle = { callService?.cycleAudioRoute() },
-                    onMuteToggle = { callService?.toggleMute() },
-                    onEndCallClick = { 
+            val isSpeaking by (callService?.isSpeaking ?: defaultFalseFlow).collectAsState()
+            val isMuted by (callService?.isMuted ?: defaultFalseFlow).collectAsState()
+            val audioRoute by (callService?.audioRoute ?: defaultRouteFlow).collectAsState()
+            val participants by (callService?.participants ?: defaultEmptyListFlow).collectAsState()
+            val stats by (callService?.connectionStats ?: defaultStatsMapFlow).collectAsState()
+            val peerQualities by (callService?.peerQualities ?: defaultQualityMapFlow).collectAsState()
+            val rawParticipants by (callService?.rawParticipants ?: defaultRawListFlow).collectAsState()
+            val isActualHost by (callService?.isHostSignalingFlow ?: defaultFalseFlow).collectAsState()
+            val effectiveHost = isActualHost || isHost
+
+            when {
+                showPinPrompt -> {
+                    BackHandler {
+                        captureIntentData = null
+                        captureIntentResult = 0
                         callService?.endCall()
                         navController.navigate("home") {
                             popUpTo("home") { inclusive = true }
                         }
-                    },
-                    onSettingsClick = { navController.navigate("settings?media=$isMediaLobby&host=$isActualHost&group=${callService?.isGroupVoice ?: false}&bidi=$isBidirectional") },
-                    onWebPlayerClick = { 
-                        val intent = android.content.Intent(context, com.tylerhats.proxitap.ui.screens.WebBrowserActivity::class.java)
-                        context.startActivity(intent)
-                    },
-                    onShowQrCodeClick = { 
-                        hostQrPayload?.let { payload ->
-                            navController.navigate("qr?payload=${java.net.URLEncoder.encode(payload, "UTF-8")}")
+                    }
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(MaterialTheme.colorScheme.background)
+                            .padding(24.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Text("Protected Lobby", style = MaterialTheme.typography.headlineMedium, color = MaterialTheme.colorScheme.primary)
+                            Spacer(modifier = Modifier.height(12.dp))
+                            Text(
+                                "This lobby requires a PIN to join.",
+                                style = MaterialTheme.typography.bodyMedium,
+                                textAlign = TextAlign.Center
+                            )
+                            Spacer(modifier = Modifier.height(24.dp))
+                            OutlinedTextField(
+                                value = pinInputField,
+                                onValueChange = { pinInputField = it },
+                                label = { Text("Enter Lobby PIN") },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            Spacer(modifier = Modifier.height(24.dp))
+                            Button(
+                                onClick = {
+                                    enteredPin = pinInputField
+                                    showPinPrompt = false
+                                },
+                                modifier = Modifier.fillMaxWidth().height(56.dp)
+                            ) {
+                                Text("Join Lobby")
+                            }
+                            Spacer(modifier = Modifier.height(12.dp))
+                            OutlinedButton(
+                                onClick = {
+                                    navController.navigate("home") {
+                                        popUpTo("home") { inclusive = true }
+                                    }
+                                },
+                                modifier = Modifier.fillMaxWidth().height(56.dp)
+                            ) {
+                                Text("Cancel")
+                            }
                         }
                     }
-                )
+                }
+                showPeerMediaProjectionPrompt -> {
+                    BackHandler {
+                        captureIntentData = null
+                        captureIntentResult = 0
+                        callService?.endCall()
+                        navController.navigate("home") {
+                            popUpTo("home") { inclusive = true }
+                        }
+                    }
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(MaterialTheme.colorScheme.background)
+                            .padding(24.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Text("Bidirectional Media Sharing", style = MaterialTheme.typography.headlineMedium, color = MaterialTheme.colorScheme.primary)
+                            Spacer(modifier = Modifier.height(16.dp))
+                            Text(
+                                "This lobby is configured for Bidirectional Media Sharing, meaning you will share your device's system audio while listening to others.\n\nTo join, please grant screen/audio capture permission.",
+                                style = MaterialTheme.typography.bodyMedium,
+                                textAlign = TextAlign.Center
+                            )
+                            Spacer(modifier = Modifier.height(32.dp))
+                            Button(
+                                onClick = {
+                                    pendingLobbyAction = {
+                                        showPeerMediaProjectionPrompt = false
+                                    }
+                                    screenCaptureLauncher.launch(mediaProjectionManager.createScreenCaptureIntent())
+                                },
+                                modifier = Modifier.fillMaxWidth().height(56.dp)
+                            ) {
+                                Text("Grant Permission & Join")
+                            }
+                            Spacer(modifier = Modifier.height(16.dp))
+                            OutlinedButton(
+                                onClick = {
+                                    navController.navigate("home") {
+                                        popUpTo("home") { inclusive = true }
+                                    }
+                                },
+                                modifier = Modifier.fillMaxWidth().height(56.dp)
+                            ) {
+                                Text("Cancel")
+                            }
+                        }
+                    }
+                }
+                else -> {
+                    CallScreen(
+                        isHost = effectiveHost,
+                        isMuted = isMuted,
+                        isSpeaking = isSpeaking,
+                        isConnecting = isConnecting || isJoiningLobby,
+                        isReconnecting = isReconnecting,
+                        isMediaLobby = isMediaLobby,
+                        isGroupVoice = callService?.isGroupVoice ?: isGroupVoice,
+                        isBidirectional = callService?.isBidirectional ?: isBidirectional,
+                        audioRoute = audioRoute,
+                        participants = participants,
+                        rawParticipants = rawParticipants,
+                        peerQualities = peerQualities,
+                        stats = stats,
+                        onAudioRouteToggle = { callService?.cycleAudioRoute() },
+                        onMuteToggle = { callService?.toggleMute() },
+                        onEndCallClick = {
+                            hostQrPayload = null
+                            captureIntentData = null
+                            captureIntentResult = 0
+                            callService?.endCall()
+                            navController.navigate("home") {
+                                popUpTo("home") { inclusive = true }
+                            }
+                        },
+                        onSettingsClick = {
+                            navController.navigate(
+                                "settings?media=$isMediaLobby&host=$effectiveHost&group=${callService?.isGroupVoice ?: false}&bidi=$isBidirectional"
+                            )
+                        },
+                        onWebPlayerClick = {
+                            context.startActivity(Intent(context, WebBrowserActivity::class.java))
+                        },
+                        onShowQrCodeClick = {
+                            hostQrPayload?.let { payload ->
+                                navController.navigate("qr?payload=${Uri.encode(payload)}")
+                            }
+                        }
+                    )
+                }
             }
         }
+
         composable(
             route = "settings?media={media}&host={host}&group={group}&bidi={bidi}",
             arguments = listOf(
-                androidx.navigation.navArgument("media") { defaultValue = "false" },
-                androidx.navigation.navArgument("host") { defaultValue = "true" },
-                androidx.navigation.navArgument("group") { defaultValue = "false" },
-                androidx.navigation.navArgument("bidi") { defaultValue = "false" }
+                navArgument("media") { defaultValue = "false" },
+                navArgument("host") { defaultValue = "true" },
+                navArgument("group") { defaultValue = "false" },
+                navArgument("bidi") { defaultValue = "false" }
             )
         ) { backStackEntry ->
             val isMediaRoute = backStackEntry.arguments?.getString("media") == "true"
