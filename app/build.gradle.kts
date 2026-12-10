@@ -105,7 +105,7 @@ dependencies {
     implementation("io.getstream:stream-webrtc-android:1.3.10")
 
     // Ktor Server (Host) & Client (Peer) for WebSockets
-    val ktorVersion = "2.3.11"
+    val ktorVersion = "3.6.2"
     implementation("io.ktor:ktor-server-core:$ktorVersion")
     implementation("io.ktor:ktor-server-cio:$ktorVersion")
     implementation("io.ktor:ktor-server-websockets:$ktorVersion")
