@@ -1,6 +1,5 @@
-# Advanced CodeQL setup for this repo. GitHub's default setup cannot build the
-# Android/Gradle project (autobuild fails), so Java/Kotlin is analysed with
-# build-mode "none" (no build needed).
+# Advanced CodeQL setup for this repo. GitHub's default setup cannot autobuild
+# the Android/Gradle project, so Kotlin is analysed with an explicit Gradle build.
 name: CodeQL
 
 on:
@@ -27,7 +26,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        language: [java-kotlin, actions]
+        include:
+          - language: java-kotlin
+            build-mode: manual
+          - language: actions
+            build-mode: none
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -38,7 +41,19 @@ jobs:
         uses: github/codeql-action/init@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
         with:
           languages: ${{ matrix.language }}
-          build-mode: none
+          build-mode: ${{ matrix.build-mode }}
+
+      - name: Set up JDK 17
+        if: matrix.language == 'java-kotlin'
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: gradle
+
+      - name: Build (Kotlin sources)
+        if: matrix.language == 'java-kotlin'
+        run: ./gradlew compileDebugKotlin --no-daemon --stacktrace
 
       - name: Perform CodeQL analysis
         uses: github/codeql-action/analyze@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
