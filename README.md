@@ -98,7 +98,7 @@ ProxiTap is a decentralized peer-to-peer communication and media-sharing app for
 
 ## 📜 Open Source & Licensing
 
-ProxiTap is licensed under the **GNU General Public License v3 (GPLv3)**.
+ProxiTap is licensed under the **GNU General Public License v3 (GPLv3)**; see [LICENSE](LICENSE). An [additional permission under GPLv3 section 7](LICENSE-EXCEPTION) allows ProxiTap to be linked or combined with Google ML Kit, which is distributed under the [ML Kit Terms of Service](https://developers.google.com/ml-kit/terms).
 
 It leverages the following open-source libraries:
 - **WebRTC** (BSD 3-Clause)
