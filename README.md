@@ -85,6 +85,7 @@ ProxiTap is a decentralized peer-to-peer communication and media-sharing app for
    * **Nearby Wi-Fi Devices & Location**: Required by Android to discover and connect to nearby Wi-Fi Aware / Hotspot peers.
    * **Record Audio**: Required for voice call microphone capture and system media projection audio capture.
    * **Bluetooth Connect**: Required for Bluetooth earbud detection and routing.
+   * **Camera**: Required only to scan a host's QR code with **Join via QR Code**.
    * **Notifications**: Required to display the ongoing foreground call control notification.
 
 ---
@@ -96,6 +97,7 @@ ProxiTap is licensed under the **GNU General Public License v3 (GPLv3)**.
 It leverages the following open-source libraries:
 - **WebRTC** (BSD 3-Clause)
 - **Jetpack Compose & Kotlin/Ktor** (Apache 2.0)
-- **ZXing & CameraX / MLKit Barcode Scanning** (Apache 2.0)
+- **ZXing & CameraX** (Apache 2.0)
+- **Google ML Kit Barcode Scanning** (closed-source; distributed under the [ML Kit Terms](https://developers.google.com/ml-kit/terms))
 
-*(All dependencies are fully permissive and strictly compatible with the GPLv3 license).*
+*(WebRTC, Jetpack Compose, Kotlin/Ktor, ZXing and CameraX are permissively licensed. ML Kit is not open source.)*
