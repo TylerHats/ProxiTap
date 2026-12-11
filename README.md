@@ -3,6 +3,12 @@
   <h1>ProxiTap</h1>
 </div>
 
+<p align="center">
+  <a href="https://github.com/TylerHats/ProxiTap/releases/latest"><img src="https://img.shields.io/github/v/release/TylerHats/ProxiTap?style=flat-square&labelColor=11161F&label=Release&color=10B981&logo=github" alt="Latest release" /></a>
+  <a href="https://github.com/TylerHats/ProxiTap/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/TylerHats/ProxiTap/ci.yml?branch=main&style=flat-square&labelColor=11161F&label=Build&logo=github" alt="Build status" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/TylerHats/ProxiTap?style=flat-square&labelColor=11161F&label=License&color=F59E0B" alt="License" /></a>
+</p>
+
 ProxiTap is a decentralized peer-to-peer communication and media-sharing app for Android. Designed specifically for off-grid or high-congestion environments (such as group scootering/cycling, hiking, travel, or crowded festivals), ProxiTap runs completely locally over direct device-to-device Wi-Fi. It requires no cellular service, access points, or internet connectivity to keep you and your team in sync.
 
 ---
