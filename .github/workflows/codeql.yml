@@ -1,5 +1,8 @@
 # Advanced CodeQL setup for this repo. GitHub's default setup cannot autobuild
 # the Android/Gradle project, so Kotlin is analysed with an explicit Gradle build.
+# Note: Disable GitHub Default Setup for CodeQL (switch CodeQL analysis to
+# Advanced) in Repository Settings -> Code security -> Code scanning so it does
+# not conflict with this workflow's SARIF uploads.
 name: CodeQL
 
 on:
@@ -37,19 +40,19 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Set up JDK 17
+        if: matrix.language == 'java-kotlin'
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: gradle
+
       - name: Initialize CodeQL
         uses: github/codeql-action/init@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
         with:
           languages: ${{ matrix.language }}
           build-mode: ${{ matrix.build-mode }}
-
-      - name: Set up JDK 17
-        if: matrix.language == 'java-kotlin'
-        uses: actions/setup-java@v5
-        with:
-          distribution: temurin
-          java-version: "17"
-          cache: gradle
 
       - name: Build (Kotlin sources)
         if: matrix.language == 'java-kotlin'
