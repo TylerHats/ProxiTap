@@ -55,6 +55,14 @@ class HotspotImpl(private val context: Context) : LocalNetworkManager {
 
     override fun getPeerInetAddress(): InetAddress? = peerInetAddress
 
+    fun currentLifecycleToken(): Long = sessionGen.get()
+
+    fun stopIfTokenMatches(token: Long) {
+        if (sessionGen.get() == token) {
+            stop()
+        }
+    }
+
     @SuppressLint("MissingPermission")
     override suspend fun startHosting(
         lobbyName: String,

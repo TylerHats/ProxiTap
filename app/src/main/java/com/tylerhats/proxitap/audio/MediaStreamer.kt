@@ -520,6 +520,12 @@ class MediaStreamer(private val context: Context) {
         }
     }
 
+    fun removePeerAudio(speakerKey: String) {
+        synchronized(mixerLock) {
+            mixerQueues.remove(speakerKey)
+        }
+    }
+
     fun stop() {
         isCapturing = false
         isPlaying = false
@@ -529,18 +535,29 @@ class MediaStreamer(private val context: Context) {
             mixerLock.notifyAll()
         }
         playbackQueue?.clear()
-        playbackQueue = null
-
-        captureThread?.interrupt()
-        playbackThread?.interrupt()
-        captureThread = null
-        playbackThread = null
 
         try { audioRecord?.stop() } catch (_: Exception) {}
+        try { audioTrack?.stop() } catch (_: Exception) {}
+
+        val cap = captureThread
+        val play = playbackThread
+        captureThread = null
+        playbackThread = null
+        cap?.interrupt()
+        play?.interrupt()
+        val self = Thread.currentThread()
+        if (cap != null && cap !== self) {
+            try { cap.join(500L) } catch (_: InterruptedException) {}
+        }
+        if (play != null && play !== self) {
+            try { play.join(500L) } catch (_: InterruptedException) {}
+        }
+
+        playbackQueue = null
+
         try { audioRecord?.release() } catch (_: Exception) {}
         audioRecord = null
 
-        try { audioTrack?.stop() } catch (_: Exception) {}
         try { audioTrack?.release() } catch (_: Exception) {}
         audioTrack = null
 

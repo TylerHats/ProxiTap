@@ -15,6 +15,8 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.consumeEach
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import org.json.JSONArray
 import org.json.JSONObject
 import java.security.SecureRandom
@@ -26,6 +28,7 @@ class SignalingServer {
     private var server: ApplicationEngine? = null
     private val serverScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
 
+    private val participantsBroadcastLock = Mutex()
     private val sessions = ConcurrentHashMap<String, DefaultWebSocketServerSession>()
     private val peerAudioChannels = ConcurrentHashMap<String, Channel<ByteArray>>()
     private val participantNames = ConcurrentHashMap<String, String>()
@@ -57,49 +60,110 @@ class SignalingServer {
     val incomingAudio = _incomingAudio.asSharedFlow()
 
     private suspend fun broadcastParticipants() {
-        val participantsList = JSONArray()
+        participantsBroadcastLock.withLock {
+            val participantsList = JSONArray()
 
-        val hostObj = JSONObject().apply {
-            put("id", "HOST")
-            put("name", hostName)
-            put("isHost", true)
-        }
-        participantsList.put(hostObj)
-
-        participantNames.forEach { (id, name) ->
-            val p = JSONObject().apply {
-                put("id", id)
-                put("name", name)
-                put("isHost", false)
+            val hostObj = JSONObject().apply {
+                put("id", "HOST")
+                put("name", hostName)
+                put("isHost", true)
             }
-            participantsList.put(p)
-        }
+            participantsList.put(hostObj)
 
-        val msg = JSONObject().apply {
-            put("type", "PARTICIPANTS_UPDATE")
-            put("participants", participantsList)
-        }
+            participantNames.forEach { (id, name) ->
+                val p = JSONObject().apply {
+                    put("id", id)
+                    put("name", name)
+                    put("isHost", false)
+                }
+                participantsList.put(p)
+            }
 
-        val msgString = msg.toString()
-        sessions.values.forEach { session ->
-            try {
-                session.send(Frame.Text(msgString))
-            } catch (e: Exception) {
-                Log.w("SignalingServer", "Failed to send PARTICIPANTS_UPDATE to a peer: ${e.message}")
+            val msg = JSONObject().apply {
+                put("type", "PARTICIPANTS_UPDATE")
+                put("participants", participantsList)
+            }
+
+            _incomingMessages.tryEmit(Pair("HOST", msg))
+            val msgString = msg.toString()
+            sessions.values.toList().forEach { session ->
+                try {
+                    withTimeoutOrNull(500L) {
+                        session.send(Frame.Text(msgString))
+                    }
+                } catch (e: Exception) {
+                    Log.w("SignalingServer", "Failed to send PARTICIPANTS_UPDATE to a peer: ${e.message}")
+                }
             }
         }
-        _incomingMessages.tryEmit(Pair("HOST", msg))
     }
 
-    private fun pruneInactiveSessions() {
-        val staleIds = sessions.entries.filter { !it.value.isActive }.map { it.key }
-        for (id in staleIds) {
-            sessions.remove(id)
-            peerAudioChannels.remove(id)?.close()
-            participantNames.remove(id)
-            peerIpAddresses.remove(id)
-            _incomingMessages.tryEmit(Pair(id, JSONObject().put("type", "LEAVE")))
+    private suspend fun removePeerSession(
+        peerId: String,
+        expectedSession: DefaultWebSocketServerSession? = null,
+        expectedAudioChannel: Channel<ByteArray>? = null,
+        shouldBroadcast: Boolean = true
+    ): Boolean {
+        val removed = if (expectedSession != null) {
+            sessions.remove(peerId, expectedSession)
+        } else {
+            sessions.remove(peerId) != null
         }
+        if (!removed) return false
+
+        if (expectedAudioChannel != null) {
+            if (peerAudioChannels.remove(peerId, expectedAudioChannel)) {
+                expectedAudioChannel.close()
+            }
+        } else {
+            peerAudioChannels.remove(peerId)?.close()
+        }
+        participantNames.remove(peerId)
+        val removedIp = peerIpAddresses.remove(peerId)
+
+        val leaveMsg = JSONObject().apply {
+            put("type", "LEAVE")
+            if (removedIp != null) {
+                put("peerIp", removedIp)
+            }
+        }
+        _incomingMessages.tryEmit(Pair(peerId, leaveMsg))
+
+        if (shouldBroadcast) {
+            withContext(NonCancellable) {
+                try {
+                    broadcastParticipants()
+                } catch (_: Exception) {}
+            }
+        }
+        return true
+    }
+
+    private suspend fun pruneInactiveSessions(): Boolean {
+        var prunedAny = false
+        val staleEntries = sessions.entries.filter { !it.value.isActive }.map { it.key to it.value }
+        for ((id, session) in staleEntries) {
+            if (removePeerSession(id, expectedSession = session, shouldBroadcast = false)) {
+                prunedAny = true
+            }
+        }
+        // Clean any orphaned peer entries that have no active session
+        val orphanIds = (peerIpAddresses.keys + participantNames.keys + peerAudioChannels.keys)
+            .filter { !sessions.containsKey(it) }
+        for (orphanId in orphanIds) {
+            peerAudioChannels.remove(orphanId)?.close()
+            participantNames.remove(orphanId)
+            val orphanIp = peerIpAddresses.remove(orphanId)
+            if (orphanIp != null) {
+                prunedAny = true
+                val leaveMsg = JSONObject().apply {
+                    put("type", "LEAVE")
+                    put("peerIp", orphanIp)
+                }
+                _incomingMessages.tryEmit(Pair(orphanId, leaveMsg))
+            }
+        }
+        return prunedAny
     }
 
     private fun verifyJoinPin(json: JSONObject): Boolean {
@@ -132,23 +196,20 @@ class SignalingServer {
                     }
                     routing {
                         webSocket("/signaling") {
-                            val rawRemoteHost = this.call.request.origin.remoteHost
-                            val cleanRemoteHost = rawRemoteHost
-                                .removePrefix("[")
-                                .removeSuffix("]")
-                                .split('%')
-                                .first()
+                            val originHeader = this.call.request.headers["Origin"]
+                            if (isOriginRejected(originHeader)) {
+                                Log.w("SignalingServer", "Rejected browser cross-origin WebSocket connection: $originHeader")
+                                close(CloseReason(CloseReason.Codes.VIOLATED_POLICY, "Cross-origin browser connections not allowed"))
+                                return@webSocket
+                            }
 
-                            if (requireLinkLocalIpv6) {
-                                val normalized = cleanRemoteHost.lowercase()
-                                val isAllowed = normalized.startsWith("fe80:") ||
-                                    normalized == "::1" ||
-                                    normalized == "127.0.0.1"
-                                if (!isAllowed) {
-                                    Log.w("SignalingServer", "Rejected non-NAN connection from $rawRemoteHost")
-                                    close(CloseReason(CloseReason.Codes.VIOLATED_POLICY, "Direct Wi-Fi Aware link required"))
-                                    return@webSocket
-                                }
+                            val rawRemoteHost = this.call.request.origin.remoteHost
+                            val cleanRemoteHost = extractCleanRemoteHost(rawRemoteHost)
+
+                            if (!isRemoteAllowed(rawRemoteHost, requireLinkLocalIpv6)) {
+                                Log.w("SignalingServer", "Rejected non-NAN connection from $rawRemoteHost")
+                                close(CloseReason(CloseReason.Codes.VIOLATED_POLICY, "Direct Wi-Fi Aware link required"))
+                                return@webSocket
                             }
 
                             Log.d("SignalingServer", "New client connected from $cleanRemoteHost")
@@ -201,12 +262,11 @@ class SignalingServer {
                                                 return@consumeEach
                                             }
                                             val joiningPeerId = rawPeerId.take(64)
-                                            currentPeerId = joiningPeerId
 
                                             val rawName = if (json.has("deviceName")) json.optString("deviceName") else "Unknown Device"
                                             val deviceName = SecurityUtils.sanitizeDisplayName(rawName)
 
-                                            pruneInactiveSessions()
+                                            var stateChangedFromCleanup = pruneInactiveSessions()
 
                                             val isExistingPeer = sessions.containsKey(joiningPeerId)
                                             if (!isExistingPeer && sessions.size + 1 >= maxParticipants) {
@@ -216,22 +276,28 @@ class SignalingServer {
                                                         .filter { it.value == cleanRemoteHost && it.key != joiningPeerId }
                                                         .map { it.key }
                                                     for (staleId in staleIds) {
-                                                        val staleSession = sessions.remove(staleId)
+                                                        val staleSession = sessions[staleId]
                                                         if (staleSession != null) {
-                                                            evictedZombie = true
+                                                            if (removePeerSession(staleId, expectedSession = staleSession, shouldBroadcast = false)) {
+                                                                evictedZombie = true
+                                                                stateChangedFromCleanup = true
+                                                                serverScope.launch {
+                                                                    try {
+                                                                        staleSession.close(CloseReason(CloseReason.Codes.NORMAL, "Replaced by reconnect"))
+                                                                    } catch (_: Exception) {}
+                                                                }
+                                                            }
+                                                        } else {
                                                             peerAudioChannels.remove(staleId)?.close()
                                                             participantNames.remove(staleId)
                                                             peerIpAddresses.remove(staleId)
-                                                            _incomingMessages.tryEmit(Pair(staleId, JSONObject().put("type", "LEAVE")))
-                                                            serverScope.launch {
-                                                                try {
-                                                                    staleSession.close(CloseReason(CloseReason.Codes.NORMAL, "Replaced by reconnect"))
-                                                                } catch (_: Exception) {}
-                                                            }
                                                         }
                                                     }
                                                 }
                                                 if (!evictedZombie && sessions.size + 1 >= maxParticipants) {
+                                                    if (stateChangedFromCleanup) {
+                                                        broadcastParticipants()
+                                                    }
                                                     val rejectMsg = JSONObject().apply {
                                                         put("type", "REJECT")
                                                         put("reason", "Lobby is full (limit $maxParticipants)")
@@ -241,6 +307,17 @@ class SignalingServer {
                                                     return@consumeEach
                                                 }
                                             }
+
+                                            val previousPeerId = currentPeerId
+                                            if (previousPeerId != null && previousPeerId != joiningPeerId) {
+                                                removePeerSession(
+                                                    peerId = previousPeerId,
+                                                    expectedSession = this,
+                                                    expectedAudioChannel = outboundAudioChannel,
+                                                    shouldBroadcast = false
+                                                )
+                                            }
+                                            currentPeerId = joiningPeerId
 
                                             val previousSession = sessions.put(joiningPeerId, this)
                                             if (previousSession != null && previousSession !== this) {
@@ -269,6 +346,21 @@ class SignalingServer {
 
                                         // Require authenticated JOIN before processing any control/WebRTC messages
                                         val authedPeerId = currentPeerId ?: return@consumeEach
+                                        if (sessions[authedPeerId] !== this) return@consumeEach
+
+                                        if (type == "LEAVE") {
+                                            currentPeerId = null
+                                            removePeerSession(
+                                                peerId = authedPeerId,
+                                                expectedSession = this,
+                                                expectedAudioChannel = outboundAudioChannel,
+                                                shouldBroadcast = true
+                                            )
+                                            try {
+                                                close(CloseReason(CloseReason.Codes.NORMAL, "Peer left"))
+                                            } catch (_: Exception) {}
+                                            return@consumeEach
+                                        }
 
                                         if (type == "UPDATE_NAME") {
                                             val newName = SecurityUtils.sanitizeDisplayName(json.optString("name", ""))
@@ -278,7 +370,7 @@ class SignalingServer {
                                         }
 
                                         // Block spoofed host-only control messages from clients
-                                        if (type in setOf("SETTINGS", "SESSION_CLOSED", "REJECT", "PARTICIPANTS_UPDATE", "WELCOME")) {
+                                        if (type in setOf("SETTINGS", "SESSION_CLOSED", "REJECT", "PARTICIPANTS_UPDATE", "WELCOME", "QUALITIES_UPDATE")) {
                                             return@consumeEach
                                         }
 
@@ -294,6 +386,7 @@ class SignalingServer {
                                         }
                                     } else if (frame is Frame.Binary) {
                                         val senderId = currentPeerId ?: return@consumeEach
+                                        if (sessions[senderId] !== this) return@consumeEach
                                         val bytes = frame.readBytes()
                                         _incomingAudio.tryEmit(Pair(senderId, bytes))
 
@@ -311,16 +404,15 @@ class SignalingServer {
                                 outboundAudioChannel.close()
                                 audioSenderJob.cancel()
                                 Log.d("SignalingServer", "Client $currentPeerId disconnected")
-                                currentPeerId?.let { id ->
-                                    if (sessions.remove(id, this)) {
-                                        peerAudioChannels.remove(id, outboundAudioChannel)
-                                        participantNames.remove(id)
-                                        peerIpAddresses.remove(id)
-                                        _incomingMessages.tryEmit(Pair(id, JSONObject().put("type", "LEAVE")))
-                                        try {
-                                            broadcastParticipants()
-                                        } catch (_: Exception) {}
-                                    }
+                                val disconnectedId = currentPeerId
+                                currentPeerId = null
+                                disconnectedId?.let { id ->
+                                    removePeerSession(
+                                        peerId = id,
+                                        expectedSession = this,
+                                        expectedAudioChannel = outboundAudioChannel,
+                                        shouldBroadcast = true
+                                    )
                                 }
                             }
                         }
@@ -378,11 +470,15 @@ class SignalingServer {
         lastStopJob = serverScope.launch {
             val msg = JSONObject().apply { put("type", "SESSION_CLOSED") }.toString()
             withTimeoutOrNull(300L) {
-                sessionsSnapshot.forEach { session ->
-                    try {
-                        session.send(Frame.Text(msg))
-                        session.close(CloseReason(CloseReason.Codes.NORMAL, "Host closed session"))
-                    } catch (_: Exception) {}
+                coroutineScope {
+                    sessionsSnapshot.forEach { session ->
+                        launch {
+                            try {
+                                session.send(Frame.Text(msg))
+                                session.close(CloseReason(CloseReason.Codes.NORMAL, "Host closed session"))
+                            } catch (_: Exception) {}
+                        }
+                    }
                 }
             }
             try {
@@ -391,8 +487,36 @@ class SignalingServer {
         }
     }
 
+    suspend fun stopServerAndAwait(timeoutMs: Long = 500L) {
+        stopServer()
+        withTimeoutOrNull(timeoutMs) {
+            lastStopJob?.join()
+        }
+    }
+
     companion object {
         @Volatile
         private var lastStopJob: Job? = null
+
+        internal fun isOriginRejected(originHeader: String?): Boolean {
+            return !originHeader.isNullOrBlank()
+        }
+
+        internal fun extractCleanRemoteHost(rawRemoteHost: String): String {
+            return rawRemoteHost
+                .trim()
+                .removePrefix("[")
+                .removeSuffix("]")
+                .substringBefore('%')
+        }
+
+        internal fun isRemoteAllowed(rawRemoteHost: String, requireLinkLocalIpv6: Boolean): Boolean {
+            if (!requireLinkLocalIpv6) return true
+            val unbracketed = rawRemoteHost.trim().removePrefix("[").removeSuffix("]")
+            val hostPart = unbracketed.substringBefore('%').lowercase()
+            val zonePart = unbracketed.substringAfter('%', "").lowercase()
+            if (zonePart == "wlan0") return false
+            return hostPart.startsWith("fe80:")
+        }
     }
 }

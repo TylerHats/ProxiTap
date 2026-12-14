@@ -49,6 +49,7 @@ class NanImpl(private val context: Context) : LocalNetworkManager {
 
     private val sessionGen = AtomicLong(0)
     private val discoveryGen = AtomicLong(0)
+    private val lifecycleGen = AtomicLong(0)
 
     @Volatile
     private var awareSession: WifiAwareSession? = null
@@ -133,6 +134,14 @@ class NanImpl(private val context: Context) : LocalNetworkManager {
 
     override fun getLocalIpAddress(): String? = localHostIpv6
 
+    fun currentLifecycleToken(): Long = lifecycleGen.get()
+
+    fun stopIfTokenMatches(token: Long) {
+        if (lifecycleGen.get() == token) {
+            stop()
+        }
+    }
+
     @SuppressLint("MissingPermission")
     override suspend fun startHosting(
         lobbyName: String,
@@ -156,6 +165,7 @@ class NanImpl(private val context: Context) : LocalNetworkManager {
 
         val gen = sessionGen.incrementAndGet()
         discoveryGen.incrementAndGet()
+        lifecycleGen.incrementAndGet()
 
         val safeName = SecurityUtils.sanitizeLobbyName(lobbyName)
         currentSessionId = UUID.randomUUID().toString().take(8)
@@ -363,6 +373,7 @@ class NanImpl(private val context: Context) : LocalNetworkManager {
 
     override fun stop() {
         Log.d("NanImpl", "Stopping NAN Session...")
+        lifecycleGen.incrementAndGet()
         stopKeepAwareSession()
         try { awareSession?.close() } catch (_: Exception) {}
         awareSession = null
@@ -377,6 +388,7 @@ class NanImpl(private val context: Context) : LocalNetworkManager {
 
         val gen = sessionGen.get()
         val dGen = discoveryGen.incrementAndGet()
+        lifecycleGen.incrementAndGet()
 
         val startSubscribe: (WifiAwareSession) -> Unit = { session ->
             if (gen == sessionGen.get() && dGen == discoveryGen.get() && publishSession == null) {
@@ -479,6 +491,7 @@ class NanImpl(private val context: Context) : LocalNetworkManager {
 
             val gen = sessionGen.incrementAndGet()
             discoveryGen.incrementAndGet()
+            lifecycleGen.incrementAndGet()
 
             val targetServiceInfo = payload.removePrefix("PROXI:NAN:S:")
             val targetParts = targetServiceInfo.split("|")
@@ -830,8 +843,11 @@ class NanImpl(private val context: Context) : LocalNetworkManager {
                 hostPeerInetAddresses.remove(peerHandle)
                 val lostIp = peerHandleToIp.remove(peerHandle)
                 if (lostIp != null) {
-                    peerIpToHandleMap.remove(lostIp)
+                    peerIpToHandleMap.remove(lostIp, peerHandle)
                 }
+                val nextAddr = hostPeerInetAddresses.values.firstOrNull()
+                lastPeerInetAddress = nextAddr
+                lastPeerIpv6 = nextAddr?.hostAddress
                 _connectedPeers.value = _connectedPeers.value - peerHandle
 
                 if (establishedPeers.isEmpty()) {
@@ -855,6 +871,13 @@ class NanImpl(private val context: Context) : LocalNetworkManager {
                 establishedPeers.remove(peerHandle)
                 hostPeerNetworks.remove(peerHandle)
                 hostPeerInetAddresses.remove(peerHandle)
+                val lostIp = peerHandleToIp.remove(peerHandle)
+                if (lostIp != null) {
+                    peerIpToHandleMap.remove(lostIp, peerHandle)
+                }
+                val nextAddr = hostPeerInetAddresses.values.firstOrNull()
+                lastPeerInetAddress = nextAddr
+                lastPeerIpv6 = nextAddr?.hostAddress
                 try { connectivityManager.unregisterNetworkCallback(this) } catch (_: Exception) {}
                 hostPeerCallbacks.remove(peerHandle, this)
                 hostPeerRequestTimestamps.remove(peerHandle)

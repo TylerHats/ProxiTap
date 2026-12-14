@@ -171,15 +171,18 @@ class SignalingClient(
 
                         try {
                             incoming.consumeEach { frame ->
+                                if (isIntentionallyDisconnected) return@consumeEach
                                 if (frame is Frame.Text) {
                                     val text = frame.readText()
                                     val json = JSONObject(text)
                                     val type = json.optString("type")
-                                    if (type == "SESSION_CLOSED") {
-                                        Log.d("SignalingClient", "Host closed the session. Disconnecting intentionally.")
+                                    if (type == "SESSION_CLOSED" || type == "REJECT") {
+                                        Log.d("SignalingClient", "Received $type from host. Disconnecting intentionally.")
                                         isIntentionallyDisconnected = true
                                         _incomingMessages.tryEmit(json)
-                                        session?.close(CloseReason(CloseReason.Codes.NORMAL, "Host closed session"))
+                                        try {
+                                            session?.close(CloseReason(CloseReason.Codes.NORMAL, type))
+                                        } catch (_: Exception) {}
                                         return@consumeEach
                                     }
                                     if (type == "PING") {
@@ -200,6 +203,8 @@ class SignalingClient(
                             sendJob.cancel()
                         }
                     }
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: Exception) {
                     consecutiveFailures++
                     Log.e("SignalingClient", "WebSocket connection failed (attempt $consecutiveFailures): ${e.message}")
@@ -210,10 +215,10 @@ class SignalingClient(
                             onStatusMessage?.invoke("Waiting for host network interface, retrying...")
                         }
                     }
+                } finally {
+                    _connectionState.value = ConnectionState.DISCONNECTED
+                    session = null
                 }
-
-                _connectionState.value = ConnectionState.DISCONNECTED
-                session = null
 
                 if (!isIntentionallyDisconnected) {
                     val backoffMs = if (currentHostIp != targetHost) {
@@ -254,23 +259,48 @@ class SignalingClient(
     }
 
     fun sendAudioData(data: ByteArray) {
+        if (isIntentionallyDisconnected || session == null) return
         outgoingAudioChannel.trySend(data)
+    }
+
+    private suspend fun closeResources(
+        activeSession: DefaultClientWebSocketSession?,
+        scopeToClose: CoroutineScope?
+    ) {
+        withTimeoutOrNull(300L) {
+            try {
+                activeSession?.close(CloseReason(CloseReason.Codes.NORMAL, "Client disconnected"))
+            } catch (_: Exception) {}
+            try {
+                client.close()
+            } catch (_: Exception) {}
+        }
+        scopeToClose?.cancel()
     }
 
     fun disconnect() {
         Log.d("SignalingClient", "Disconnecting client")
         isIntentionallyDisconnected = true
+        _connectionState.value = ConnectionState.DISCONNECTED
         while (outgoingAudioChannel.tryReceive().isSuccess) { /* clear */ }
         val activeSession = session
         session = null
         val scopeToClose = connectionScope
         connectionScope = null
         CoroutineScope(Dispatchers.IO).launch {
-            withTimeoutOrNull(300L) {
-                try { activeSession?.close() } catch (_: Exception) {}
-                try { client.close() } catch (_: Exception) {}
-            }
-            scopeToClose?.cancel()
+            closeResources(activeSession, scopeToClose)
         }
+    }
+
+    suspend fun disconnectSuspend() {
+        Log.d("SignalingClient", "Disconnecting client (suspend)")
+        isIntentionallyDisconnected = true
+        _connectionState.value = ConnectionState.DISCONNECTED
+        while (outgoingAudioChannel.tryReceive().isSuccess) { /* clear */ }
+        val activeSession = session
+        session = null
+        val scopeToClose = connectionScope
+        connectionScope = null
+        closeResources(activeSession, scopeToClose)
     }
 }

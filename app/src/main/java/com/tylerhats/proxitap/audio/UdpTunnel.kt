@@ -12,6 +12,24 @@ import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
 
+internal fun parseNumericIp(ipOrKey: String): InetAddress? {
+    val clean = ipOrKey.trim().removePrefix("[").removeSuffix("]").substringBefore('%')
+    if (clean.isEmpty()) return null
+    val isIpv4Literal = clean.all { it in '0'..'9' || it == '.' } && clean.count { it == '.' } == 3
+    val isIpv6Literal = clean.contains(':') && clean.all {
+        it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' || it == ':' || it == '.'
+    }
+    if (!isIpv4Literal && !isIpv6Literal) return null
+    return try {
+        InetAddress.getByName(clean)
+    } catch (_: Exception) {
+        null
+    }
+}
+
+internal fun addrBytesKey(addr: InetAddress): String =
+    addr.address.joinToString("") { "%02x".format(it) }
+
 /**
  * Local loopback UDP bridge (`127.0.0.1:0` <-> peer WebRTC ICE port) running on dedicated
  * urgent-audio threads to avoid per-packet coroutine overhead or static port collisions.
@@ -68,11 +86,11 @@ class UdpProxy(
             while (isRunning) {
                 try {
                     packet.length = buffer.size
-                    socket?.receive(packet) ?: break
+                    s.receive(packet)
                     val data = packet.data.copyOf(packet.length)
                     onUdpDataReceived(data)
                 } catch (_: SocketException) {
-                    if (isRunning) Log.w("UdpProxy", "Socket closed/error on port $localListenPort")
+                    if (isRunning && !s.isClosed) Log.w("UdpProxy", "Socket closed/error on port $localListenPort")
                     break
                 } catch (e: Exception) {
                     if (isRunning) Log.e("UdpProxy", "Error receiving UDP on port $localListenPort", e)
@@ -87,7 +105,7 @@ class UdpProxy(
             while (isRunning) {
                 try {
                     val data = txQueue.take()
-                    if (!isRunning) break
+                    if (!isRunning || s.isClosed) break
                     val target = localTargetPort
                     if (target == null) {
                         synchronized(pendingLock) {
@@ -99,16 +117,16 @@ class UdpProxy(
                     while (true) {
                         val queued = synchronized(pendingLock) { pendingPackets.poll() } ?: break
                         try {
-                            socket?.send(DatagramPacket(queued, queued.size, localAddress, target))
+                            s.send(DatagramPacket(queued, queued.size, localAddress, target))
                         } catch (_: Exception) {}
                     }
                     if (data.isNotEmpty()) {
-                        socket?.send(DatagramPacket(data, data.size, localAddress, target))
+                        s.send(DatagramPacket(data, data.size, localAddress, target))
                     }
                 } catch (_: InterruptedException) {
                     break
                 } catch (_: SocketException) {
-                    if (!isRunning) break
+                    if (!isRunning || s.isClosed) break
                 } catch (e: Exception) {
                     if (isRunning) Log.w("UdpProxy", "Error sending UDP to $localTargetPort: ${e.message}")
                 }
@@ -145,6 +163,12 @@ class UdpProxy(
             return
         }
         offerTx(data)
+    }
+
+    fun resetTarget() {
+        localTargetPort = null
+        synchronized(pendingLock) { pendingPackets.clear() }
+        txQueue.clear()
     }
 
     fun stop() {
@@ -191,6 +215,7 @@ class DirectUdpAudioStreamer(
     val lossTracker = UdpPacketLossTracker()
 
     private val peers = ConcurrentHashMap<String, PeerEndpoint>()
+    private val suppressedAutoPinPeers = ConcurrentHashMap<String, Long>()
     private val txQueue = ArrayBlockingQueue<ByteArray>(8)
 
     private var rxThread: Thread? = null
@@ -206,6 +231,10 @@ class DirectUdpAudioStreamer(
     }
 
     fun addOrUpdatePeer(peerKey: String, address: InetAddress) {
+        suppressedAutoPinPeers.remove(addrBytesKey(address))
+        peers.entries.removeIf { (k, ep) ->
+            k != peerKey && ep.address.address.contentEquals(address.address)
+        }
         peers[peerKey] = PeerEndpoint(peerKey, address)
         Log.d("DirectUdpAudio", "Registered UDP peer [$peerKey] -> ${address.hostAddress}")
         sendKeepAliveTo(address)
@@ -214,16 +243,38 @@ class DirectUdpAudioStreamer(
     fun addOrUpdatePeerIp(peerKey: String, ipStr: String) {
         try {
             val clean = ipStr.trim().removePrefix("[").removeSuffix("]")
-            if (clean.isEmpty()) return
+            if (clean.isEmpty() || parseNumericIp(clean) == null) return
             val resolved = InetAddress.getByName(clean)
+            suppressedAutoPinPeers.remove(addrBytesKey(resolved))
+
             val existing = peers[peerKey]
-            // Preserve a kernel-scoped InetAddress when raw IPv6/IPv4 bytes already match
-            if (existing == null || !existing.address.address.contentEquals(resolved.address) || !clean.contains("%")) {
-                if (existing == null || !existing.address.address.contentEquals(resolved.address)) {
-                    peers[peerKey] = PeerEndpoint(peerKey, resolved)
-                    Log.d("DirectUdpAudio", "Resolved UDP peer [$peerKey] -> $resolved")
-                    sendKeepAliveTo(resolved)
-                }
+            val existingSameIp = peers.entries.firstOrNull { (k, ep) ->
+                k != peerKey && ep.address.address.contentEquals(resolved.address)
+            }
+            if (existingSameIp != null) {
+                peers.remove(existingSameIp.key)
+            }
+
+            val baseEndpoint = existing ?: existingSameIp?.value
+            val hasScope = clean.contains("%")
+            // Preserve a kernel-scoped InetAddress when raw IPv6/IPv4 bytes already match and new string is unscoped
+            val addrToStore = if (
+                baseEndpoint != null &&
+                baseEndpoint.address.address.contentEquals(resolved.address) &&
+                !hasScope
+            ) {
+                baseEndpoint.address
+            } else {
+                resolved
+            }
+
+            val shouldNotify = existing == null ||
+                !existing.address.address.contentEquals(addrToStore.address) ||
+                (hasScope && existing.address != addrToStore)
+            peers[peerKey] = PeerEndpoint(peerKey, addrToStore)
+            if (shouldNotify) {
+                Log.d("DirectUdpAudio", "Resolved UDP peer [$peerKey] -> $addrToStore")
+                sendKeepAliveTo(addrToStore)
             }
         } catch (e: Exception) {
             Log.e("DirectUdpAudio", "Failed to resolve peer IP '$ipStr': ${e.message}")
@@ -231,11 +282,75 @@ class DirectUdpAudioStreamer(
     }
 
     fun removePeer(peerKey: String) {
-        peers.remove(peerKey)
+        val now = System.currentTimeMillis()
+        peers.remove(peerKey)?.let { removed ->
+            suppressedAutoPinPeers[addrBytesKey(removed.address)] = now + AUTO_PIN_SUPPRESS_MS
+        }
+        val parsed = parseNumericIp(peerKey)
+        if (parsed != null) {
+            suppressedAutoPinPeers[addrBytesKey(parsed)] = now + AUTO_PIN_SUPPRESS_MS
+            val iter = peers.entries.iterator()
+            while (iter.hasNext()) {
+                val entry = iter.next()
+                if (entry.value.address.address.contentEquals(parsed.address)) {
+                    suppressedAutoPinPeers[addrBytesKey(entry.value.address)] = now + AUTO_PIN_SUPPRESS_MS
+                    iter.remove()
+                }
+            }
+        }
+        if (peers.isEmpty()) {
+            txQueue.clear()
+            lastReceivedSeqNum = -1
+            lastRxAudioTimeMs = 0L
+            lossTracker.reset()
+        }
     }
 
     fun clearPeers() {
+        val now = System.currentTimeMillis()
+        peers.values.forEach { ep ->
+            suppressedAutoPinPeers[addrBytesKey(ep.address)] = now + AUTO_PIN_SUPPRESS_MS
+        }
         peers.clear()
+        txQueue.clear()
+        lastReceivedSeqNum = -1
+        lastRxAudioTimeMs = 0L
+        lossTracker.reset()
+    }
+
+    internal fun peerCount(): Int = peers.size
+
+    internal fun hasPeer(peerKey: String): Boolean = peers.containsKey(peerKey)
+
+    internal fun tryPinOrAcceptIncomingPeer(
+        srcAddr: InetAddress,
+        expectedToken: Int,
+        rxToken: Int,
+        nowMs: Long = System.currentTimeMillis()
+    ): Boolean {
+        if (!isPacketAuthorized(srcAddr, expectedToken, rxToken, requireLinkLocal)) {
+            return false
+        }
+        for (endpoint in peers.values) {
+            if (endpoint.address.address.contentEquals(srcAddr.address)) {
+                endpoint.address = srcAddr
+                return true
+            }
+        }
+        val keyBytes = addrBytesKey(srcAddr)
+        val suppressedUntil = suppressedAutoPinPeers[keyBytes] ?: 0L
+        if (suppressedUntil > nowMs) {
+            return false
+        }
+        suppressedAutoPinPeers.remove(keyBytes)
+
+        // Allow initial scoped address pin only when token matched and IPv6/IPv4 wasn't learned yet
+        if (expectedToken != 0 && peers.isEmpty()) {
+            val key = srcAddr.hostAddress?.split('%')?.first() ?: "peer"
+            peers[key] = PeerEndpoint(key, srcAddr)
+            return true
+        }
+        return false
     }
 
     fun bindToNetwork(network: Network?) {
@@ -304,42 +419,18 @@ class DirectUdpAudioStreamer(
             while (isRunning) {
                 try {
                     packet.length = buffer.size
-                    socket?.receive(packet) ?: break
+                    s.receive(packet)
                     if (packet.length < HEADER_BYTES) continue
 
                     val srcAddr = packet.address ?: continue
-                    if (requireLinkLocal && !srcAddr.isLinkLocalAddress && !srcAddr.isLoopbackAddress) {
-                        continue
-                    }
-
                     val expectedToken = authToken
                     val rxToken =
                         ((buffer[0].toInt() and 0xFF) shl 24) or
                             ((buffer[1].toInt() and 0xFF) shl 16) or
                             ((buffer[2].toInt() and 0xFF) shl 8) or
                             (buffer[3].toInt() and 0xFF)
-                    if (expectedToken != 0 && rxToken != expectedToken) {
+                    if (!tryPinOrAcceptIncomingPeer(srcAddr, expectedToken, rxToken)) {
                         continue
-                    }
-
-                    // Validate or refresh scoped InetAddress only for registered peers (never allow unpinned LAN hijack)
-                    var knownPeer = false
-                    for (endpoint in peers.values) {
-                        if (endpoint.address.address.contentEquals(srcAddr.address)) {
-                            endpoint.address = srcAddr
-                            knownPeer = true
-                            break
-                        }
-                    }
-                    if (!knownPeer) {
-                        // Allow initial scoped address pin only when token matched and IPv6/IPv4 wasn't learned yet
-                        if (expectedToken != 0 && peers.isEmpty()) {
-                            val key = srcAddr.hostAddress?.split('%')?.first() ?: "peer"
-                            peers[key] = PeerEndpoint(key, srcAddr)
-                            knownPeer = true
-                        } else {
-                            continue
-                        }
                     }
 
                     val seqNum = ((buffer[4].toInt() and 0xFF) shl 8) or (buffer[5].toInt() and 0xFF)
@@ -380,7 +471,7 @@ class DirectUdpAudioStreamer(
                     System.arraycopy(buffer, HEADER_BYTES, rawAudio, 0, rawAudio.size)
                     onAudioFrameReceived(rawAudio, lostBefore)
                 } catch (_: SocketException) {
-                    if (!isRunning) break
+                    if (!isRunning || s.isClosed) break
                 } catch (e: Exception) {
                     if (isRunning) Log.e("DirectUdpAudio", "Error in UDP receiver: ${e.message}")
                 }
@@ -395,7 +486,7 @@ class DirectUdpAudioStreamer(
             while (isRunning) {
                 try {
                     val data = txQueue.take()
-                    if (!isRunning) break
+                    if (!isRunning || s.isClosed) break
                     if (peers.isEmpty()) continue
 
                     val totalLen = data.size + HEADER_BYTES
@@ -415,7 +506,6 @@ class DirectUdpAudioStreamer(
                     packetBuf[5] = (seq and 0xFF).toByte()
                     System.arraycopy(data, 0, packetBuf, HEADER_BYTES, data.size)
 
-                    val s = socket ?: continue
                     for (endpoint in peers.values) {
                         try {
                             s.send(DatagramPacket(packetBuf, totalLen, endpoint.address, remotePort))
@@ -423,6 +513,8 @@ class DirectUdpAudioStreamer(
                     }
                 } catch (_: InterruptedException) {
                     break
+                } catch (_: SocketException) {
+                    if (!isRunning || s.isClosed) break
                 } catch (e: Exception) {
                     if (isRunning) Log.w("DirectUdpAudio", "Error sending UDP audio frame: ${e.message}")
                 }
@@ -454,7 +546,11 @@ class DirectUdpAudioStreamer(
     fun stop() {
         isRunning = false
         peers.clear()
+        suppressedAutoPinPeers.clear()
         txQueue.clear()
+        lastReceivedSeqNum = -1
+        lastRxAudioTimeMs = 0L
+        lossTracker.reset()
         try { socket?.close() } catch (_: Exception) {}
         socket = null
         rxThread?.interrupt()
@@ -469,6 +565,19 @@ class DirectUdpAudioStreamer(
         const val HEADER_BYTES = 6
         const val SEQ_MOD = 65535
         const val KEEPALIVE_SEQ = 0xFFFF
+        internal const val AUTO_PIN_SUPPRESS_MS = 5000L
+
+        internal fun isPacketAuthorized(
+            srcAddr: InetAddress,
+            expectedToken: Int,
+            rxToken: Int,
+            requireLinkLocal: Boolean
+        ): Boolean {
+            if (srcAddr.isLoopbackAddress) return false
+            if (requireLinkLocal && !srcAddr.isLinkLocalAddress) return false
+            if (expectedToken == 0 || rxToken != expectedToken) return false
+            return true
+        }
     }
 }
 
@@ -498,6 +607,7 @@ class WebRtcUdpRelay(
     @Volatile
     private var lastRxTimeMs = 0L
 
+    private val suppressedAutoPinPeers = ConcurrentHashMap<String, Long>()
     private val txQueue = ArrayBlockingQueue<ByteArray>(48)
     private var rxThread: Thread? = null
     private var txThread: Thread? = null
@@ -516,6 +626,7 @@ class WebRtcUdpRelay(
     }
 
     fun updatePeerAddress(address: InetAddress) {
+        suppressedAutoPinPeers.remove(addrBytesKey(address))
         targetAddress = address
         sendKeepAlive()
     }
@@ -523,18 +634,74 @@ class WebRtcUdpRelay(
     fun updatePeerIp(ipStr: String) {
         try {
             val clean = ipStr.trim().removePrefix("[").removeSuffix("]")
-            if (clean.isEmpty()) return
+            if (clean.isEmpty() || parseNumericIp(clean) == null) return
             val resolved = InetAddress.getByName(clean)
+            suppressedAutoPinPeers.remove(addrBytesKey(resolved))
             val existing = targetAddress
-            if (existing == null || !existing.address.contentEquals(resolved.address) || clean.contains("%")) {
-                if (existing == null || !existing.address.contentEquals(resolved.address)) {
-                    targetAddress = resolved
-                    sendKeepAlive()
-                }
+            val hasScope = clean.contains("%")
+            if (existing == null || !existing.address.contentEquals(resolved.address) || (hasScope && existing != resolved)) {
+                targetAddress = resolved
+                sendKeepAlive()
             }
         } catch (e: Exception) {
             Log.w("WebRtcUdpRelay", "Failed to resolve peer IP '$ipStr': ${e.message}")
         }
+    }
+
+    fun removePeer(ipStr: String) {
+        val now = System.currentTimeMillis()
+        val parsed = parseNumericIp(ipStr)
+        if (parsed != null) {
+            suppressedAutoPinPeers[addrBytesKey(parsed)] = now + DirectUdpAudioStreamer.AUTO_PIN_SUPPRESS_MS
+        }
+        val current = targetAddress
+        if (current != null && (parsed == null || current.address.contentEquals(parsed.address))) {
+            suppressedAutoPinPeers[addrBytesKey(current)] = now + DirectUdpAudioStreamer.AUTO_PIN_SUPPRESS_MS
+            clearPeerState()
+        }
+    }
+
+    fun clearPeer() {
+        targetAddress?.let {
+            suppressedAutoPinPeers[addrBytesKey(it)] = System.currentTimeMillis() + DirectUdpAudioStreamer.AUTO_PIN_SUPPRESS_MS
+        }
+        clearPeerState()
+    }
+
+    private fun clearPeerState() {
+        targetAddress = null
+        udpConfirmed = false
+        lastRxTimeMs = 0L
+        txQueue.clear()
+    }
+
+    internal fun currentTargetAddress(): InetAddress? = targetAddress
+
+    internal fun tryAcceptIncomingPeer(
+        srcAddr: InetAddress,
+        expectedToken: Int,
+        rxToken: Int,
+        nowMs: Long = System.currentTimeMillis()
+    ): Boolean {
+        if (!DirectUdpAudioStreamer.isPacketAuthorized(srcAddr, expectedToken, rxToken, requireLinkLocal)) {
+            return false
+        }
+        val existingTarget = targetAddress
+        if (existingTarget == null) {
+            val keyBytes = addrBytesKey(srcAddr)
+            val suppressedUntil = suppressedAutoPinPeers[keyBytes] ?: 0L
+            if (suppressedUntil > nowMs) {
+                return false
+            }
+            suppressedAutoPinPeers.remove(keyBytes)
+            targetAddress = srcAddr
+            return true
+        }
+        if (existingTarget.address.contentEquals(srcAddr.address)) {
+            targetAddress = srcAddr
+            return true
+        }
+        return false
     }
 
     fun bindToNetwork(network: Network?) {
@@ -599,28 +766,17 @@ class WebRtcUdpRelay(
             while (isRunning) {
                 try {
                     packet.length = buffer.size
-                    socket?.receive(packet) ?: break
+                    s.receive(packet)
                     if (packet.length < 4) continue
 
                     val srcAddr = packet.address ?: continue
-                    if (requireLinkLocal && !srcAddr.isLinkLocalAddress && !srcAddr.isLoopbackAddress) {
-                        continue
-                    }
-
                     val expectedToken = authToken
                     val rxToken =
                         ((buffer[0].toInt() and 0xFF) shl 24) or
                             ((buffer[1].toInt() and 0xFF) shl 16) or
                             ((buffer[2].toInt() and 0xFF) shl 8) or
                             (buffer[3].toInt() and 0xFF)
-                    if (expectedToken != 0 && rxToken != expectedToken) {
-                        continue
-                    }
-
-                    val existingTarget = targetAddress
-                    if (existingTarget == null || existingTarget.address.contentEquals(srcAddr.address)) {
-                        targetAddress = srcAddr
-                    } else {
+                    if (!tryAcceptIncomingPeer(srcAddr, expectedToken, rxToken)) {
                         continue
                     }
 
@@ -633,7 +789,7 @@ class WebRtcUdpRelay(
                     System.arraycopy(buffer, 4, payload, 0, payload.size)
                     onPacketReceived(payload)
                 } catch (_: SocketException) {
-                    if (!isRunning) break
+                    if (!isRunning || s.isClosed) break
                 } catch (e: Exception) {
                     if (isRunning) Log.w("WebRtcUdpRelay", "RX error: ${e.message}")
                 }
@@ -648,7 +804,7 @@ class WebRtcUdpRelay(
             while (isRunning) {
                 try {
                     val payload = txQueue.take()
-                    if (!isRunning) break
+                    if (!isRunning || s.isClosed) break
                     val target = targetAddress ?: continue
                     val totalLen = payload.size + 4
                     if (outBuf.size < totalLen) {
@@ -660,11 +816,11 @@ class WebRtcUdpRelay(
                     outBuf[2] = ((token ushr 8) and 0xFF).toByte()
                     outBuf[3] = (token and 0xFF).toByte()
                     System.arraycopy(payload, 0, outBuf, 4, payload.size)
-                    socket?.send(DatagramPacket(outBuf, totalLen, target, remotePort))
+                    s.send(DatagramPacket(outBuf, totalLen, target, remotePort))
                 } catch (_: InterruptedException) {
                     break
                 } catch (_: SocketException) {
-                    if (!isRunning) break
+                    if (!isRunning || s.isClosed) break
                 } catch (e: Exception) {
                     if (isRunning) Log.w("WebRtcUdpRelay", "TX error: ${e.message}")
                 }
@@ -693,9 +849,8 @@ class WebRtcUdpRelay(
 
     fun stop() {
         isRunning = false
-        udpConfirmed = false
-        targetAddress = null
-        txQueue.clear()
+        suppressedAutoPinPeers.clear()
+        clearPeerState()
         try { socket?.close() } catch (_: Exception) {}
         socket = null
         rxThread?.interrupt()
