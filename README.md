@@ -98,12 +98,14 @@ ProxiTap is a decentralized peer-to-peer communication and media-sharing app for
 
 ## 📜 Open Source & Licensing
 
-ProxiTap is licensed under the **GNU General Public License v3 (GPLv3)**; see [LICENSE](LICENSE). An [additional permission under GPLv3 section 7](LICENSE-EXCEPTION) allows ProxiTap to be linked or combined with Google ML Kit, which is distributed under the [ML Kit Terms of Service](https://developers.google.com/ml-kit/terms).
+ProxiTap is licensed under the **GNU General Public License v3 (GPLv3)**; see [LICENSE](LICENSE). An [additional permission under GPLv3 section 7](LICENSE-EXCEPTION) allows ProxiTap to be linked or combined with Google ML Kit and its transitive Google Play Services / Android ODML client libraries.
 
-It leverages the following open-source libraries:
-- **WebRTC** (BSD 3-Clause)
-- **Jetpack Compose & Kotlin/Ktor** (Apache 2.0)
+### Open-Source Libraries
+- **WebRTC** (`stream-webrtc-android`, BSD 3-Clause)
+- **Jetpack Compose, AndroidX & Kotlin/Ktor** (Apache 2.0)
 - **ZXing & CameraX** (Apache 2.0)
-- **Google ML Kit Barcode Scanning** (closed-source; distributed under the [ML Kit Terms](https://developers.google.com/ml-kit/terms))
 
-*(WebRTC, Jetpack Compose, Kotlin/Ktor, ZXing and CameraX are permissively licensed. ML Kit is not open source.)*
+### Proprietary / Closed-Source Dependencies
+*(Not open source; covered by the [GPLv3 section 7 exception](LICENSE-EXCEPTION):)*
+- **Google ML Kit Barcode Scanning** (`com.google.mlkit:barcode-scanning`, `play-services-mlkit-barcode-scanning`) — closed-source; distributed under the [ML Kit Terms of Service](https://developers.google.com/ml-kit/terms).
+- **Google Play Services & Android ODML** (transitive dependencies `play-services-base`, `play-services-basement`, `play-services-tasks`, `odml:image`) — closed-source; distributed under the [Android Software Development Kit License](https://developer.android.com/studio/terms.html).
