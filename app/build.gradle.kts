@@ -1,6 +1,14 @@
+import javax.inject.Inject
+import org.gradle.kotlin.dsl.newInstance
+import org.gradle.process.ExecOperations
+import org.jetbrains.kotlin.gradle.dsl.JvmTarget
+
+interface InjectedExecOps {
+    @get:Inject val execOps: ExecOperations
+}
+
 plugins {
     id("com.android.application")
-    id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
@@ -51,12 +59,14 @@ android {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
-    kotlinOptions {
-        jvmTarget = "17"
-    }
-
     buildFeatures {
         compose = true
+    }
+}
+
+kotlin {
+    compilerOptions {
+        jvmTarget.set(JvmTarget.JVM_17)
     }
 }
 
@@ -64,6 +74,7 @@ android {
 // entry prior to AGP's strip/extract tasks so BUNDLE-METADATA/com.android.tools.build.debugsymbols
 // is always populated in the release App Bundle (.aab) for Google Play Console.
 tasks.matching { it.name == "mergeReleaseNativeLibs" }.configureEach {
+    val injected = project.objects.newInstance<InjectedExecOps>()
     doLast {
         val ndkDir = android.ndkDirectory
         val prebuiltDir = ndkDir.resolve("toolchains/llvm/prebuilt")
@@ -74,7 +85,7 @@ tasks.matching { it.name == "mergeReleaseNativeLibs" }.configureEach {
             .firstOrNull { it.name == "llvm-objcopy" && it.canExecute() }
         if (llvmObjcopy != null) {
             outputs.files.asFileTree.matching { include("**/*.so") }.forEach { soFile ->
-                exec {
+                injected.execOps.exec {
                     commandLine(
                         llvmObjcopy.absolutePath,
                         "--add-symbol",
@@ -90,7 +101,7 @@ tasks.matching { it.name == "mergeReleaseNativeLibs" }.configureEach {
 
 dependencies {
     // Core Android/Compose
-    implementation("androidx.core:core-ktx:1.13.1")
+    implementation("androidx.core:core-ktx:1.20.0")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.2")
     implementation("androidx.activity:activity-compose:1.9.0")
     implementation(platform("androidx.compose:compose-bom:2024.06.00"))
@@ -98,7 +109,7 @@ dependencies {
     implementation("androidx.compose.ui:ui-graphics")
     implementation("androidx.compose.ui:ui-tooling-preview")
     implementation("androidx.compose.material3:material3")
-    implementation("androidx.navigation:navigation-compose:2.7.7")
+    implementation("androidx.navigation:navigation-compose:2.10.2")
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.8.2")
 
     // WebRTC (Stream's build of Google's WebRTC)
@@ -114,7 +125,7 @@ dependencies {
     implementation("io.ktor:ktor-client-websockets:$ktorVersion")
 
     // QR Code Generation
-    implementation("com.google.zxing:core:3.5.3")
+    implementation("com.google.zxing:core:3.6.0")
 
     // CameraX & MLKit for QR Scanning
     val cameraxVersion = "1.4.2"
