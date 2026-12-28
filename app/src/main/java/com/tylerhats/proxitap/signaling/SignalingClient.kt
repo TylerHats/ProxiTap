@@ -17,6 +17,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import org.json.JSONObject
+import kotlin.time.Duration.Companion.milliseconds
 
 enum class ConnectionState {
     DISCONNECTED, CONNECTING, CONNECTED
@@ -33,7 +34,7 @@ class SignalingClient(
 
     private val client = HttpClient(CIO) {
         install(WebSockets) {
-            pingInterval = 4_000L
+            pingInterval = 4_000.milliseconds
         }
         engine {
             requestTimeout = 3_000L

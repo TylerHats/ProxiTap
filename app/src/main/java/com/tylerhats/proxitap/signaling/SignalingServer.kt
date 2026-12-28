@@ -4,6 +4,7 @@ import android.util.Log
 import com.tylerhats.proxitap.util.SecurityUtils
 import io.ktor.server.application.*
 import io.ktor.server.cio.CIO
+import io.ktor.server.cio.CIOApplicationEngine
 import io.ktor.server.engine.*
 import io.ktor.server.plugins.origin
 import io.ktor.server.routing.*
@@ -20,12 +21,12 @@ import kotlinx.coroutines.sync.withLock
 import org.json.JSONArray
 import org.json.JSONObject
 import java.security.SecureRandom
-import java.time.Duration
 import java.util.concurrent.ConcurrentHashMap
+import kotlin.time.Duration.Companion.seconds
 
 class SignalingServer {
     @Volatile
-    private var server: ApplicationEngine? = null
+    private var server: EmbeddedServer<CIOApplicationEngine, CIOApplicationEngine.Configuration>? = null
     private val serverScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
 
     private val participantsBroadcastLock = Mutex()
@@ -189,8 +190,8 @@ class SignalingServer {
             try {
                 server = embeddedServer(CIO, port = port, host = "0.0.0.0") {
                     install(WebSockets) {
-                        pingPeriod = Duration.ofSeconds(4)
-                        timeout = Duration.ofSeconds(6)
+                        pingPeriod = 4.seconds
+                        timeout = 6.seconds
                         maxFrameSize = 65_536L
                         masking = false
                     }

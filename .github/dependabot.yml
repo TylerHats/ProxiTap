@@ -12,6 +12,10 @@ updates:
         update-types:
           - "minor"
           - "patch"
+    ignore:
+      # CodeQL 2.27.x currently supports Kotlin versions below 2.4.30
+      - dependency-name: "org.jetbrains.kotlin.plugin.compose"
+        versions: [">= 2.4.30"]
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
