@@ -14,7 +14,7 @@ plugins {
 
 android {
     namespace = "com.tylerhats.proxitap"
-    compileSdk = 36
+    compileSdk = 37
 
     defaultConfig {
         applicationId = "dev.hatsthings.proxitap"
