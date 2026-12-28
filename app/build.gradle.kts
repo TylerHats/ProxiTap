@@ -75,8 +75,10 @@ kotlin {
 // is always populated in the release App Bundle (.aab) for Google Play Console.
 tasks.matching { it.name == "mergeReleaseNativeLibs" }.configureEach {
     val injected = project.objects.newInstance<InjectedExecOps>()
+    val ndkDirProvider = androidComponents.sdkComponents.ndkDirectory
     doLast {
-        val ndkDir = android.ndkDirectory
+        val ndkDir = ndkDirProvider.orNull?.asFile ?: return@doLast
+        if (!ndkDir.exists()) return@doLast
         val prebuiltDir = ndkDir.resolve("toolchains/llvm/prebuilt")
         val searchRoot = if (prebuiltDir.exists()) prebuiltDir else ndkDir
         val llvmObjcopy = searchRoot
