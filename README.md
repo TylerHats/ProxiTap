@@ -98,16 +98,18 @@ ProxiTap is a decentralized peer-to-peer communication and media-sharing app for
 
 ## 📜 Open Source & Licensing
 
-ProxiTap is licensed under the **GNU General Public License v3 (GPLv3)**; see [LICENSE](LICENSE). An [additional permission under GPLv3 section 7](LICENSE-EXCEPTION) allows ProxiTap to be linked or combined with Google ML Kit and its transitive Google Play Services / Android ODML client libraries.
+ProxiTap is licensed under the **GNU General Public License v3.0 or later (`GPL-3.0-or-later`)** (`Copyright (C) 2026 Tyler Hatfield`); see [LICENSE](LICENSE). An [additional permission under GPLv3 section 7](LICENSE-EXCEPTION) allows ProxiTap to be linked or combined with Google ML Kit and its transitive Google Play Services / Android ODML client libraries. External contributions to ProxiTap are licensed under `GPL-3.0-or-later` including the `LICENSE-EXCEPTION` section 7 permission.
+
+See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for full dependency license details.
 
 ### Open-Source Libraries
-- **WebRTC** (`stream-webrtc-android`, BSD 3-Clause)
+- **WebRTC** (`stream-webrtc-android`, Apache 2.0; underlying WebRTC BSD 3-Clause)
 - **Jetpack Compose, AndroidX & Kotlin/Ktor** (Apache 2.0)
 - **ZXing & CameraX** (Apache 2.0)
 
 ### Proprietary / Closed-Source Dependencies
 *(Not open source; covered by the [GPLv3 section 7 exception](LICENSE-EXCEPTION):)*
-- **Google ML Kit Barcode Scanning** (`com.google.mlkit:barcode-scanning`, `play-services-mlkit-barcode-scanning`) — closed-source; distributed under the [ML Kit Terms of Service](https://developers.google.com/ml-kit/terms).
+- **Google ML Kit Barcode Scanning** (`com.google.mlkit:barcode-scanning`, `barcode-scanning-common`, `vision-common`, `vision-interfaces`, `common`, `play-services-mlkit-barcode-scanning`) — closed-source; distributed under the [ML Kit Terms of Service](https://developers.google.com/ml-kit/terms).
 - **Google Play Services & Android ODML** (transitive dependencies `play-services-base`, `play-services-basement`, `play-services-tasks`, `odml:image`) — closed-source; distributed under the [Android Software Development Kit License](https://developer.android.com/studio/terms.html).
 
 ---
