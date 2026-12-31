@@ -33,6 +33,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.core.net.toUri
 import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
@@ -363,7 +364,7 @@ fun ProxiTapApp() {
             ScannerScreen(
                 onQrCodeScanned = { url ->
                     try {
-                        val uri = Uri.parse(url)
+                        val uri = url.toUri()
                         navController.navigate(uri)
                     } catch (e: Exception) {
                         Log.e("MainActivity", "Failed to parse QR URL", e)

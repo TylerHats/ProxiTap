@@ -49,7 +49,9 @@ object AudioPacketCodec {
         redOpus: ByteArray? = null,
         redLen: Int = redOpus?.size ?: 0
     ): ByteArray {
-        val includeRed = redOpus != null && redLen > 0 && redFrameMs != null
+        val red = redOpus
+        val redMs = redFrameMs
+        val includeRed = red != null && redLen > 0 && redMs != null
         val flags = (if (primaryFrameMs == 5) FLAG_FRAME_5MS else 0) or
             (if (includeRed) FLAG_HAS_RED else 0)
         val totalSize = 5 + primaryLen + if (includeRed) (3 + redLen) else 0
@@ -60,12 +62,12 @@ object AudioPacketCodec {
         out[3] = ((primaryLen ushr 8) and 0xFF).toByte()
         out[4] = (primaryLen and 0xFF).toByte()
         System.arraycopy(primaryOpus, 0, out, 5, primaryLen)
-        if (includeRed) {
+        if (red != null && redLen > 0 && redMs != null) {
             var pos = 5 + primaryLen
-            out[pos++] = (if (redFrameMs == 5) FLAG_FRAME_5MS else 0).toByte()
+            out[pos++] = (if (redMs == 5) FLAG_FRAME_5MS else 0).toByte()
             out[pos++] = ((redLen ushr 8) and 0xFF).toByte()
             out[pos++] = (redLen and 0xFF).toByte()
-            System.arraycopy(redOpus!!, 0, out, pos, redLen)
+            System.arraycopy(red, 0, out, pos, redLen)
         }
         return out
     }

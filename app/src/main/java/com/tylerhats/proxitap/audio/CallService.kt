@@ -21,6 +21,7 @@ import android.util.Log
 import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import androidx.core.app.Person
+import androidx.core.content.edit
 import com.tylerhats.proxitap.MainActivity
 import com.tylerhats.proxitap.network.HotspotImpl
 import com.tylerhats.proxitap.network.LocalNetworkManager
@@ -1895,17 +1896,17 @@ class CallService : Service(), SharedPreferences.OnSharedPreferenceChangeListene
                                         val aecChanged = oldAec != aec
 
                                         localPrefs.unregisterOnSharedPreferenceChangeListener(this@CallService)
-                                        localPrefs.edit()
-                                            .putBoolean("opus_dtx", dtx)
-                                            .putBoolean("opus_low_latency_10ms", ptimeMs == 10)
-                                            .putInt("media_frame_ms", mediaFrameMs)
-                                            .putInt("media_opus_bitrate", mediaOpusBitrate)
-                                            .putInt("group_opus_bitrate", groupOpusBitrate)
-                                            .putFloat("dtx_threshold", dtxThresh)
-                                            .putBoolean("ns_enabled", ns)
-                                            .putBoolean("aec_enabled", aec)
-                                            .putInt("group_sample_rate", groupSampleRate)
-                                            .apply()
+                                        localPrefs.edit {
+                                            putBoolean("opus_dtx", dtx)
+                                            putBoolean("opus_low_latency_10ms", ptimeMs == 10)
+                                            putInt("media_frame_ms", mediaFrameMs)
+                                            putInt("media_opus_bitrate", mediaOpusBitrate)
+                                            putInt("group_opus_bitrate", groupOpusBitrate)
+                                            putFloat("dtx_threshold", dtxThresh)
+                                            putBoolean("ns_enabled", ns)
+                                            putBoolean("aec_enabled", aec)
+                                            putInt("group_sample_rate", groupSampleRate)
+                                        }
                                         localPrefs.registerOnSharedPreferenceChangeListener(this@CallService)
 
                                         if (!isMediaLobby) {

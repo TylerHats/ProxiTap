@@ -23,6 +23,8 @@ import java.util.Arrays
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
@@ -96,9 +98,39 @@ class MediaStreamer(private val context: Context) {
     private var playbackThread: Thread? = null
     private var groupMixerThread: Thread? = null
 
+    private class QueuedMixerFrame(
+        val data: ByteArray,
+        val length: Int,
+        val pooled: Boolean
+    )
+
+    internal class PcmFramePool(
+        val frameBytes: Int = 1920,
+        private val maxPooled: Int = 32
+    ) {
+        private val pool = ArrayBlockingQueue<ByteArray>(maxPooled)
+
+        fun acquire(sizeBytes: Int = frameBytes): ByteArray =
+            if (sizeBytes == frameBytes) pool.poll() ?: ByteArray(frameBytes) else ByteArray(sizeBytes)
+
+        fun release(buffer: ByteArray) {
+            if (buffer.size == frameBytes) {
+                pool.offer(buffer)
+            }
+        }
+
+        fun size(): Int = pool.size
+
+        fun clear() {
+            pool.clear()
+        }
+    }
+
     // Multi-speaker mixer state for Group Voice
-    private val mixerLock = Object()
-    private val mixerQueues = ConcurrentHashMap<String, ArrayDeque<ByteArray>>()
+    private val mixerLock = ReentrantLock()
+    private val mixerCondition = mixerLock.newCondition()
+    private val mixerQueues = ConcurrentHashMap<String, ArrayDeque<QueuedMixerFrame>>()
+    private val groupPcmPool = PcmFramePool(frameBytes = 1920, maxPooled = 32)
     @Volatile
     private var mixerWaitingForData = false
 
@@ -810,7 +842,7 @@ class MediaStreamer(private val context: Context) {
 
             val hint = PerformanceHintHelper(context, 20_000_000L)
             val slotDurationNs = 20_000_000L
-            val framesBuffer = ArrayList<ByteArray>(8)
+            val framesBuffer = ArrayList<QueuedMixerFrame>(8)
             val emptyKeys = ArrayList<String>(8)
             var mixAcc = IntArray(960)
             var mixOut = ByteArray(1920)
@@ -824,11 +856,11 @@ class MediaStreamer(private val context: Context) {
                         var mixedBytes: ByteArray? = null
                         var mixedLen = 0
 
-                        synchronized(mixerLock) {
+                        mixerLock.withLock {
                             while (isPlaying && mixerQueues.values.none { it.isNotEmpty() }) {
                                 nextSlotNs = 0L
                                 mixerWaitingForData = true
-                                mixerLock.wait(25L)
+                                mixerCondition.await(25L, TimeUnit.MILLISECONDS)
                             }
                             mixerWaitingForData = false
                             if (!isPlaying) return@Thread
@@ -841,9 +873,7 @@ class MediaStreamer(private val context: Context) {
                             while (isPlaying) {
                                 val remainingNs = nextSlotNs - System.nanoTime()
                                 if (remainingNs <= 0L) break
-                                val waitMs = remainingNs / 1_000_000L
-                                val waitNanos = (remainingNs % 1_000_000L).toInt()
-                                mixerLock.wait(waitMs, waitNanos)
+                                mixerCondition.awaitNanos(remainingNs)
                             }
                             if (!isPlaying) return@Thread
 
@@ -873,41 +903,51 @@ class MediaStreamer(private val context: Context) {
                         }
 
                         val workStartNs = System.nanoTime()
-                        if (framesBuffer.size == 1) {
-                            mixedBytes = framesBuffer[0]
-                            mixedLen = mixedBytes.size
-                        } else if (framesBuffer.size > 1) {
-                            val maxEvenBytes = framesBuffer.maxOf { it.size } and 0x7FFFFFFE
-                            if (maxEvenBytes > 0) {
-                                val sampleCount = maxEvenBytes / 2
-                                if (mixAcc.size < sampleCount) mixAcc = IntArray(sampleCount)
-                                if (mixOut.size < maxEvenBytes) mixOut = ByteArray(maxEvenBytes)
-                                Arrays.fill(mixAcc, 0, sampleCount, 0)
-                                for (fIdx in 0 until framesBuffer.size) {
-                                    val frame = framesBuffer[fIdx]
-                                    val count = minOf(sampleCount, frame.size / 2)
-                                    for (s in 0 until count) {
-                                        val idx = s * 2
-                                        val sample = ((frame[idx + 1].toInt() shl 8) or (frame[idx].toInt() and 0xFF)).toShort().toInt()
-                                        mixAcc[s] += sample
+                        try {
+                            if (framesBuffer.size == 1) {
+                                mixedBytes = framesBuffer[0].data
+                                mixedLen = framesBuffer[0].length
+                            } else if (framesBuffer.size > 1) {
+                                val maxEvenBytes = framesBuffer.maxOf { it.length } and 0x7FFFFFFE
+                                if (maxEvenBytes > 0) {
+                                    val sampleCount = maxEvenBytes / 2
+                                    if (mixAcc.size < sampleCount) mixAcc = IntArray(sampleCount)
+                                    if (mixOut.size < maxEvenBytes) mixOut = ByteArray(maxEvenBytes)
+                                    Arrays.fill(mixAcc, 0, sampleCount, 0)
+                                    for (fIdx in 0 until framesBuffer.size) {
+                                        val qf = framesBuffer[fIdx]
+                                        val frame = qf.data
+                                        val count = minOf(sampleCount, qf.length / 2)
+                                        for (s in 0 until count) {
+                                            val idx = s * 2
+                                            val sample = ((frame[idx + 1].toInt() shl 8) or (frame[idx].toInt() and 0xFF)).toShort().toInt()
+                                            mixAcc[s] += sample
+                                        }
                                     }
+                                    for (s in 0 until sampleCount) {
+                                        val mixed = mixAcc[s].coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+                                        val idx = s * 2
+                                        mixOut[idx] = (mixed and 0xFF).toByte()
+                                        mixOut[idx + 1] = ((mixed ushr 8) and 0xFF).toByte()
+                                    }
+                                    mixedBytes = mixOut
+                                    mixedLen = maxEvenBytes
                                 }
-                                for (s in 0 until sampleCount) {
-                                    val mixed = mixAcc[s].coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
-                                    val idx = s * 2
-                                    mixOut[idx] = (mixed and 0xFF).toByte()
-                                    mixOut[idx + 1] = ((mixed ushr 8) and 0xFF).toByte()
-                                }
-                                mixedBytes = mixOut
-                                mixedLen = maxEvenBytes
                             }
-                        }
 
-                        if (mixedBytes != null && mixedLen > 0) {
-                            if (oboe != null) {
-                                oboe.write(mixedBytes, 0, mixedLen)
-                            } else {
-                                track?.write(mixedBytes, 0, mixedLen, AudioTrack.WRITE_BLOCKING)
+                            if (mixedBytes != null && mixedLen > 0) {
+                                if (oboe != null) {
+                                    oboe.write(mixedBytes, 0, mixedLen)
+                                } else {
+                                    track?.write(mixedBytes, 0, mixedLen, AudioTrack.WRITE_BLOCKING)
+                                }
+                            }
+                        } finally {
+                            for (i in 0 until framesBuffer.size) {
+                                val qf = framesBuffer[i]
+                                if (qf.pooled) {
+                                    groupPcmPool.release(qf.data)
+                                }
                             }
                         }
                         hint.reportActualWorkDuration(System.nanoTime() - workStartNs)
@@ -937,18 +977,28 @@ class MediaStreamer(private val context: Context) {
         }
     }
 
-    fun playPeerAudioData(speakerKey: String, data: ByteArray) {
-        if (!isPlaying) return
-        synchronized(mixerLock) {
+    private fun enqueueMixerFrame(speakerKey: String, data: ByteArray, length: Int, pooled: Boolean) {
+        if (!isPlaying) {
+            if (pooled) groupPcmPool.release(data)
+            return
+        }
+        mixerLock.withLock {
             val q = mixerQueues.getOrPut(speakerKey) { ArrayDeque(6) }
             while (q.size >= 4) {
-                q.removeFirst()
+                val dropped = q.removeFirst()
+                if (dropped.pooled) {
+                    groupPcmPool.release(dropped.data)
+                }
             }
-            q.addLast(data)
+            q.addLast(QueuedMixerFrame(data, length, pooled))
             if (mixerWaitingForData) {
-                mixerLock.notifyAll()
+                mixerCondition.signalAll()
             }
         }
+    }
+
+    fun playPeerAudioData(speakerKey: String, data: ByteArray) {
+        enqueueMixerFrame(speakerKey, data, data.size, pooled = false)
     }
 
     fun playEncodedGroupAudio(speakerKey: String, seqNum: Int, opusBytes: ByteArray) {
@@ -966,6 +1016,7 @@ class MediaStreamer(private val context: Context) {
         }
 
         val frameSamples = 960 // 20ms @ 48kHz
+        val frameBytes = frameSamples * 2
         val prevSeq = state.lastSeqNum
         if (prevSeq >= 0) {
             var diff = (seqNum - ((prevSeq + 1) and 0xFFFF))
@@ -976,33 +1027,41 @@ class MediaStreamer(private val context: Context) {
                 return
             }
             if (diff == 1) {
-                val fecOut = ByteArray(frameSamples * 2)
+                val fecOut = groupPcmPool.acquire(frameBytes)
                 val fecSamples = state.decoder.decodeFec(opusBytes, frameSamples, fecOut)
                 if (fecSamples > 0) {
-                    playPeerAudioData(speakerKey, if (fecSamples == frameSamples) fecOut else fecOut.copyOf(fecSamples * 2))
+                    enqueueMixerFrame(speakerKey, fecOut, fecSamples * 2, pooled = true)
+                } else {
+                    groupPcmPool.release(fecOut)
                 }
             } else if (diff in 2..3) {
                 repeat((diff - 1).coerceAtMost(2)) {
-                    val plcOut = ByteArray(frameSamples * 2)
+                    val plcOut = groupPcmPool.acquire(frameBytes)
                     val plcSamples = state.decoder.decodePlc(frameSamples, plcOut)
                     if (plcSamples > 0) {
-                        playPeerAudioData(speakerKey, if (plcSamples == frameSamples) plcOut else plcOut.copyOf(plcSamples * 2))
+                        enqueueMixerFrame(speakerKey, plcOut, plcSamples * 2, pooled = true)
+                    } else {
+                        groupPcmPool.release(plcOut)
                     }
                 }
             }
         }
         state.lastSeqNum = seqNum
 
-        val pcmOut = ByteArray(frameSamples * 2)
+        val pcmOut = groupPcmPool.acquire(frameBytes)
         val decodedSamples = state.decoder.decode(opusBytes, frameSamples, pcmOut)
         if (decodedSamples > 0) {
-            playPeerAudioData(speakerKey, if (decodedSamples == frameSamples) pcmOut else pcmOut.copyOf(decodedSamples * 2))
+            enqueueMixerFrame(speakerKey, pcmOut, decodedSamples * 2, pooled = true)
+        } else {
+            groupPcmPool.release(pcmOut)
         }
     }
 
     fun removePeerAudio(speakerKey: String) {
-        synchronized(mixerLock) {
-            mixerQueues.remove(speakerKey)
+        mixerLock.withLock {
+            mixerQueues.remove(speakerKey)?.forEach { qf ->
+                if (qf.pooled) groupPcmPool.release(qf.data)
+            }
         }
         speakerDecoders.remove(speakerKey)?.decoder?.close()
     }
@@ -1031,10 +1090,16 @@ class MediaStreamer(private val context: Context) {
             activePlaybackBackend = "Inactive"
             onProjectionStoppedCallback = null
 
-            synchronized(mixerLock) {
+            mixerLock.withLock {
+                mixerQueues.values.forEach { q ->
+                    q.forEach { qf ->
+                        if (qf.pooled) groupPcmPool.release(qf.data)
+                    }
+                }
                 mixerQueues.clear()
+                groupPcmPool.clear()
                 mixerWaitingForData = false
-                mixerLock.notifyAll()
+                mixerCondition.signalAll()
             }
             playbackQueue?.clear()
 

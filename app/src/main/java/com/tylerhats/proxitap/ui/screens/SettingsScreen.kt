@@ -10,6 +10,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
+import androidx.core.content.edit
 import kotlin.math.roundToInt
 
 @Composable
@@ -116,7 +117,7 @@ fun SettingsScreen(
             value = displayName,
             onValueChange = { 
                 displayName = it
-                prefs.edit().putString("display_name", it).apply()
+                prefs.edit { putString("display_name", it) }
             },
             label = { Text("Display Name") },
             modifier = Modifier.fillMaxWidth()
@@ -157,7 +158,7 @@ fun SettingsScreen(
                     checked = nsEnabled,
                     onCheckedChange = { 
                         nsEnabled = it
-                        prefs.edit().putBoolean("ns_enabled", it).apply()
+                        prefs.edit { putBoolean("ns_enabled", it) }
                     },
                     enabled = isHost
                 )
@@ -173,7 +174,7 @@ fun SettingsScreen(
                     checked = aecEnabled,
                     onCheckedChange = { 
                         aecEnabled = it
-                        prefs.edit().putBoolean("aec_enabled", it).apply()
+                        prefs.edit { putBoolean("aec_enabled", it) }
                     },
                     enabled = isHost
                 )
@@ -197,7 +198,7 @@ fun SettingsScreen(
                         checked = bluetoothMic,
                         onCheckedChange = { 
                             bluetoothMic = it
-                            prefs.edit().putBoolean("bluetooth_mic", it).apply()
+                            prefs.edit { putBoolean("bluetooth_mic", it) }
                         }
                     )
                 }
@@ -222,7 +223,7 @@ fun SettingsScreen(
                     checked = opusDtx,
                     onCheckedChange = { 
                         opusDtx = it
-                        prefs.edit().putBoolean("opus_dtx", it).apply()
+                        prefs.edit { putBoolean("opus_dtx", it) }
                     },
                     enabled = isHost,
                     modifier = Modifier.testTag("switch_opus_dtx")
@@ -251,7 +252,7 @@ fun SettingsScreen(
                             dtxThreshold = it
                         },
                         onValueChangeFinished = {
-                            prefs.edit().putFloat("dtx_threshold", dtxThreshold).apply()
+                            prefs.edit { putFloat("dtx_threshold", dtxThreshold) }
                         },
                         valueRange = 10f..250f,
                         enabled = isHost
@@ -284,7 +285,7 @@ fun SettingsScreen(
                         checked = dynamicBitrateEnabled,
                         onCheckedChange = { 
                             dynamicBitrateEnabled = it
-                            prefs.edit().putBoolean("dynamic_bitrate_enabled", it).apply()
+                            prefs.edit { putBoolean("dynamic_bitrate_enabled", it) }
                         },
                         enabled = isHost
                     )
@@ -309,7 +310,7 @@ fun SettingsScreen(
                         checked = opusLowLatency10ms,
                         onCheckedChange = {
                             opusLowLatency10ms = it
-                            prefs.edit().putBoolean("opus_low_latency_10ms", it).apply()
+                            prefs.edit { putBoolean("opus_low_latency_10ms", it) }
                         },
                         enabled = isHost,
                         modifier = Modifier.testTag("switch_opus_low_latency_10ms")
@@ -336,7 +337,7 @@ fun SettingsScreen(
                         onValueChangeFinished = {
                             val index = currentBitrateIndex.roundToInt()
                             val selectedBitrate = bitrateOptions[index]
-                            prefs.edit().putInt("opus_bitrate", selectedBitrate).apply()
+                            prefs.edit { putInt("opus_bitrate", selectedBitrate) }
                         },
                         valueRange = 0f..7f,
                         steps = 6,
@@ -374,7 +375,7 @@ fun SettingsScreen(
                         onValueChangeFinished = {
                             val index = currentGroupBitrateIndex.roundToInt()
                             val selectedRate = groupBitrateOptions[index]
-                            prefs.edit().putInt("group_opus_bitrate", selectedRate).apply()
+                            prefs.edit { putInt("group_opus_bitrate", selectedRate) }
                         },
                         valueRange = 0f..3f,
                         steps = 2,
@@ -412,7 +413,7 @@ fun SettingsScreen(
                     checked = media5msEnabled,
                     onCheckedChange = {
                         media5msEnabled = it
-                        prefs.edit().putInt("media_frame_ms", if (it) 5 else 10).apply()
+                        prefs.edit { putInt("media_frame_ms", if (it) 5 else 10) }
                     },
                     enabled = isHost,
                     modifier = Modifier.testTag("switch_media_5ms")
@@ -435,7 +436,7 @@ fun SettingsScreen(
                     onValueChange = { currentMediaBitrateIndex = it },
                     onValueChangeFinished = {
                         val selected = mediaBitrateOptions[currentMediaBitrateIndex.roundToInt()]
-                        prefs.edit().putInt("media_opus_bitrate", selected).apply()
+                        prefs.edit { putInt("media_opus_bitrate", selected) }
                     },
                     valueRange = 0f..4f,
                     steps = 3,
@@ -468,7 +469,7 @@ fun SettingsScreen(
                         maxParticipants = maxVal
                     },
                     onValueChangeFinished = {
-                        prefs.edit().putInt("max_participants", maxParticipants).apply()
+                        prefs.edit { putInt("max_participants", maxParticipants) }
                     },
                     valueRange = 2f..8f,
                     steps = 5,
@@ -524,7 +525,7 @@ fun SettingsScreen(
                     checked = hardwarePtt,
                     onCheckedChange = { 
                         hardwarePtt = it
-                        prefs.edit().putBoolean("hardware_ptt", it).apply()
+                        prefs.edit { putBoolean("hardware_ptt", it) }
                     },
                     modifier = Modifier.testTag("switch_hardware_ptt")
                 )

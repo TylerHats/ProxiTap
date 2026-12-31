@@ -62,7 +62,7 @@ class UdpProxy(
     private var isRunning = false
     private val localAddress: InetAddress = InetAddress.getByName("127.0.0.1")
 
-    private val pendingLock = Object()
+    private val pendingLock = Any()
     private val pendingPackets = ConcurrentLinkedQueue<ByteArray>()
     private val txQueue = ArrayBlockingQueue<ByteArray>(48)
 

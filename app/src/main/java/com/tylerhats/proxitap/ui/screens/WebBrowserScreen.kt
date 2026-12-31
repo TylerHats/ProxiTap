@@ -30,6 +30,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.content.edit
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URLEncoder
@@ -70,7 +71,7 @@ private fun saveBookmarks(context: Context, bookmarks: List<Bookmark>) {
         obj.put("url", b.url)
         arr.put(obj)
     }
-    prefs.edit().putString("bookmarks", arr.toString()).apply()
+    prefs.edit { putString("bookmarks", arr.toString()) }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)

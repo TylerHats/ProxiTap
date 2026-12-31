@@ -663,14 +663,10 @@ class NanImpl(private val context: Context) : LocalNetworkManager {
                                                         if (gen != sessionGen.get()) return@postDelayed
                                                         val h = discoveredPeerHandle
                                                         val sub = subscribeSession
-                                                        if (h != null && sub != null) {
-                                                            try {
-                                                                sub.sendMessage(h, 99, "RESET_NDP".toByteArray())
-                                                            } catch (_: Exception) {}
-                                                            startConnectionRetryLoop(h, gen)
-                                                        } else {
-                                                            startSubscribeAndHandshake(useInstantMode = false)
-                                                        }
+                                                        try {
+                                                            sub?.sendMessage(h, 99, "RESET_NDP".toByteArray())
+                                                        } catch (_: Exception) {}
+                                                        startConnectionRetryLoop(h, gen)
                                                     }, 500L)
                                                 }
                                             }
