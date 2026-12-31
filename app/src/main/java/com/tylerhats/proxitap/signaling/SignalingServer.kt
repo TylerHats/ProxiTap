@@ -544,7 +544,7 @@ class SignalingServer {
     @OptIn(ExperimentalCoroutinesApi::class)
     fun stopServer() {
         Log.d("SignalingServer", "Stopping Ktor WebSocket server (async)")
-        val engineToStop: ApplicationEngine?
+        val engineToStop: EmbeddedServer<CIOApplicationEngine, CIOApplicationEngine.Configuration>?
         val stoppedPort: Int?
         val oldScope: CoroutineScope
         val startToWait: Job?
