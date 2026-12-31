@@ -6,6 +6,8 @@
 
 | Library | License |
 | :--- | :--- |
+| `libopus 1.5.2` (vendored under `app/src/main/cpp/opus/`) | BSD-3-Clause |
+| `com.google.oboe:oboe` | Apache-2.0 |
 | `io.getstream:stream-webrtc-android` | Apache-2.0 (underlying WebRTC: BSD-3-Clause) |
 | `androidx.camera:*` (CameraX) | Apache-2.0 (with BSD `libyuv`) |
 | `androidx.core:core-ktx`, `androidx.compose.*`, `androidx.navigation:*`, `androidx.lifecycle:*` | Apache-2.0 |

@@ -97,7 +97,7 @@ class HotspotImpl(private val context: Context) : LocalNetworkManager {
                         hotspotReservation = reservation
 
                         val config = reservation?.softApConfiguration
-                        val ssid = config?.ssid
+                        val ssid = config?.wifiSsid?.bytes?.decodeToString()?.removeSurrounding("\"")
                         val password = config?.passphrase
 
                         if (ssid != null && password != null) {
@@ -169,9 +169,7 @@ class HotspotImpl(private val context: Context) : LocalNetworkManager {
     }
 
     private fun extractHostIpv4(linkProperties: LinkProperties): String? {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            linkProperties.dhcpServerAddress?.hostAddress?.let { return it }
-        }
+        linkProperties.dhcpServerAddress?.hostAddress?.let { return it }
         for (route in linkProperties.routes) {
             if (route.isDefaultRoute && route.gateway != null) {
                 return route.gateway?.hostAddress

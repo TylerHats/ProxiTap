@@ -47,12 +47,7 @@ class HardwarePttManager(
                     return super.onMediaButtonEvent(mediaButtonIntent)
                 }
 
-                val keyEvent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    mediaButtonIntent.getParcelableExtra(Intent.EXTRA_KEY_EVENT, KeyEvent::class.java)
-                } else {
-                    @Suppress("DEPRECATION")
-                    mediaButtonIntent.getParcelableExtra(Intent.EXTRA_KEY_EVENT)
-                }
+                val keyEvent = mediaButtonIntent.getParcelableExtra(Intent.EXTRA_KEY_EVENT, KeyEvent::class.java)
 
                 if (keyEvent != null && keyEvent.action == KeyEvent.ACTION_DOWN && keyEvent.repeatCount == 0) {
                     when (keyEvent.keyCode) {

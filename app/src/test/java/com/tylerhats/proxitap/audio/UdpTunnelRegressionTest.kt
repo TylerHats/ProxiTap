@@ -83,4 +83,21 @@ class UdpTunnelRegressionTest {
         val expanded = InetAddress.getByName("fe80:0000:0000:0000:0000:0000:0000:0001")
         assertEquals(addrBytesKey(compressed), addrBytesKey(expanded))
     }
+
+    @Test
+    fun directUdpStreamer_tracksSequencePerPeerForInterleavedGroupSpeakers() {
+        val streamer = DirectUdpAudioStreamer(authToken = 9999) { _, _ -> }
+        val p1 = DirectUdpAudioStreamer.PeerEndpoint("p1", InetAddress.getByName("10.0.2.2"))
+        val p2 = DirectUdpAudioStreamer.PeerEndpoint("p2", InetAddress.getByName("10.0.2.3"))
+
+        // Interleaved packets where peer 1 is at seq 50..51 and peer 2 is at seq 5..6
+        // must both be accepted with 0 loss (no cross-peer dropping).
+        assertEquals(0, streamer.computeLostPacketsForEndpoint(p1, 50, nowMs = 1000L))
+        assertEquals(0, streamer.computeLostPacketsForEndpoint(p2, 5, nowMs = 1005L))
+        assertEquals(0, streamer.computeLostPacketsForEndpoint(p1, 51, nowMs = 1020L))
+        assertEquals(0, streamer.computeLostPacketsForEndpoint(p2, 6, nowMs = 1025L))
+        // Duplicate on peer 2 is dropped without affecting peer 1
+        assertNull(streamer.computeLostPacketsForEndpoint(p2, 6, nowMs = 1026L))
+        assertEquals(0, streamer.computeLostPacketsForEndpoint(p1, 52, nowMs = 1040L))
+    }
 }

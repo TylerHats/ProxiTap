@@ -233,9 +233,11 @@ class DirectUdpAudioStreamer(
     @Volatile var authToken: Int = 0,
     private val onAudioFrameReceived: (ByteArray, Int) -> Unit
 ) {
-    private data class PeerEndpoint(
+    internal class PeerEndpoint(
         val key: String,
-        @Volatile var address: InetAddress
+        @Volatile var address: InetAddress,
+        @Volatile var lastReceivedSeqNum: Int = -1,
+        @Volatile var lastRxAudioTimeMs: Long = 0L
     )
 
     @Volatile
@@ -254,8 +256,11 @@ class DirectUdpAudioStreamer(
 
     private val peers = ConcurrentHashMap<String, PeerEndpoint>()
     private val suppressedAutoPinPeers = ConcurrentHashMap<String, Long>()
-    private val txQueue = ArrayBlockingQueue<ByteArray>(8)
+    private val txQueue = ArrayBlockingQueue<Pair<ByteArray, InetAddress?>>(16)
     private val lifecycleLock = Any()
+
+    @Volatile
+    var onAudioFrameWithSender: ((ByteArray, Int, InetAddress) -> Unit)? = null
 
     private var rxThread: Thread? = null
     private var txThread: Thread? = null
@@ -361,35 +366,73 @@ class DirectUdpAudioStreamer(
 
     internal fun hasPeer(peerKey: String): Boolean = peers.containsKey(peerKey)
 
-    internal fun tryPinOrAcceptIncomingPeer(
+    internal fun resolveAuthorizedPeerEndpoint(
         srcAddr: InetAddress,
         expectedToken: Int,
         rxToken: Int,
         nowMs: Long = System.currentTimeMillis()
-    ): Boolean {
+    ): PeerEndpoint? {
         if (!isPacketAuthorized(srcAddr, expectedToken, rxToken, requireLinkLocal)) {
-            return false
+            return null
         }
         for (endpoint in peers.values) {
             if (endpoint.address.address.contentEquals(srcAddr.address)) {
                 endpoint.address = srcAddr
-                return true
+                return endpoint
             }
         }
         val keyBytes = addrBytesKey(srcAddr)
         val suppressedUntil = suppressedAutoPinPeers[keyBytes] ?: 0L
         if (suppressedUntil > nowMs) {
-            return false
+            return null
         }
         suppressedAutoPinPeers.remove(keyBytes)
 
         // Allow initial scoped address pin only when token matched and IPv6/IPv4 wasn't learned yet
         if (expectedToken != 0 && peers.isEmpty()) {
             val key = srcAddr.hostAddress?.split('%')?.first() ?: "peer"
-            peers[key] = PeerEndpoint(key, srcAddr)
-            return true
+            val created = PeerEndpoint(key, srcAddr)
+            peers[key] = created
+            return created
         }
-        return false
+        return null
+    }
+
+    internal fun tryPinOrAcceptIncomingPeer(
+        srcAddr: InetAddress,
+        expectedToken: Int,
+        rxToken: Int,
+        nowMs: Long = System.currentTimeMillis()
+    ): Boolean = resolveAuthorizedPeerEndpoint(srcAddr, expectedToken, rxToken, nowMs) != null
+
+    internal fun computeLostPacketsForEndpoint(
+        endpoint: PeerEndpoint,
+        seqNum: Int,
+        nowMs: Long = System.currentTimeMillis()
+    ): Int? {
+        val prevSeq = endpoint.lastReceivedSeqNum
+        val prevTime = endpoint.lastRxAudioTimeMs
+        endpoint.lastRxAudioTimeMs = nowMs
+
+        if (prevSeq == -1 || (nowMs - prevTime) > 600L) {
+            endpoint.lastReceivedSeqNum = seqNum
+            return 0
+        }
+        if (seqNum < 25 && prevSeq in 30 until (SEQ_MOD - 100)) {
+            endpoint.lastReceivedSeqNum = seqNum
+            return 0
+        }
+        val expectedNext = (prevSeq + 1) % SEQ_MOD
+        var diff = seqNum - expectedNext
+        if (diff < -(SEQ_MOD / 2)) diff += SEQ_MOD
+        if (diff > (SEQ_MOD / 2)) diff -= SEQ_MOD
+        if (diff < 0) {
+            if (diff > -500) return null
+            endpoint.lastReceivedSeqNum = seqNum
+            return 0
+        }
+        endpoint.lastReceivedSeqNum = seqNum
+        return diff.coerceIn(0, 5)
     }
 
     fun bindToNetwork(network: Network?) {
@@ -470,9 +513,8 @@ class DirectUdpAudioStreamer(
                                 ((buffer[1].toInt() and 0xFF) shl 16) or
                                 ((buffer[2].toInt() and 0xFF) shl 8) or
                                 (buffer[3].toInt() and 0xFF)
-                        if (!tryPinOrAcceptIncomingPeer(srcAddr, expectedToken, rxToken)) {
-                            continue
-                        }
+                        val endpoint = resolveAuthorizedPeerEndpoint(srcAddr, expectedToken, rxToken)
+                            ?: continue
 
                         val seqNum = ((buffer[4].toInt() and 0xFF) shl 8) or (buffer[5].toInt() and 0xFF)
                         if (seqNum == KEEPALIVE_SEQ || packet.length == HEADER_BYTES) {
@@ -481,36 +523,12 @@ class DirectUdpAudioStreamer(
 
                         lossTracker.trackPacket(seqNum)
 
-                        val now = System.currentTimeMillis()
-                        val prevTime = lastRxAudioTimeMs
-                        lastRxAudioTimeMs = now
-
-                        val lostBefore: Int
-                        if (lastReceivedSeqNum == -1 || (now - prevTime) > 600L) {
-                            lastReceivedSeqNum = seqNum
-                            lostBefore = 0
-                        } else if (seqNum < 25 && lastReceivedSeqNum in 30 until (SEQ_MOD - 100)) {
-                            // Sender restarted from sequence 0; resync cleanly
-                            lastReceivedSeqNum = seqNum
-                            lostBefore = 0
-                        } else {
-                            val expectedNext = (lastReceivedSeqNum + 1) % SEQ_MOD
-                            var diff = seqNum - expectedNext
-                            if (diff < -(SEQ_MOD / 2)) diff += SEQ_MOD
-                            if (diff > (SEQ_MOD / 2)) diff -= SEQ_MOD
-                            if (diff < 0) {
-                                if (diff > -500) continue
-                                lastReceivedSeqNum = seqNum
-                                lostBefore = 0
-                            } else {
-                                lostBefore = diff.coerceIn(0, 5)
-                                lastReceivedSeqNum = seqNum
-                            }
-                        }
+                        val lostBefore = computeLostPacketsForEndpoint(endpoint, seqNum) ?: continue
 
                         val rawAudio = ByteArray(packet.length - HEADER_BYTES)
                         System.arraycopy(buffer, HEADER_BYTES, rawAudio, 0, rawAudio.size)
                         onAudioFrameReceived(rawAudio, lostBefore)
+                        onAudioFrameWithSender?.invoke(rawAudio, lostBefore, srcAddr)
                     } catch (_: SocketException) {
                         if (!isRunning || s.isClosed) break
                     } catch (e: Exception) {
@@ -527,7 +545,7 @@ class DirectUdpAudioStreamer(
                 val txPacket = DatagramPacket(packetBuf, 0)
                 while (isRunning) {
                     try {
-                        val data = txQueue.take()
+                        val (data, excludeAddr) = txQueue.take()
                         if (!isRunning || s.isClosed) break
                         if (peers.isEmpty()) continue
 
@@ -551,6 +569,9 @@ class DirectUdpAudioStreamer(
                         txPacket.setData(packetBuf, 0, totalLen)
                         txPacket.port = remotePort
                         for (endpoint in peers.values) {
+                            if (excludeAddr != null && endpoint.address.address.contentEquals(excludeAddr.address)) {
+                                continue
+                            }
                             try {
                                 txPacket.address = endpoint.address
                                 s.send(txPacket)
@@ -581,11 +602,14 @@ class DirectUdpAudioStreamer(
         }
     }
 
-    fun sendAudio(data: ByteArray) {
+    fun hasActivePeer(): Boolean = peers.isNotEmpty()
+
+    fun sendAudio(data: ByteArray, excludePeerAddress: InetAddress? = null) {
         if (!isRunning || peers.isEmpty()) return
-        if (!txQueue.offer(data)) {
+        val item = data to excludePeerAddress
+        if (!txQueue.offer(item)) {
             txQueue.poll()
-            txQueue.offer(data)
+            txQueue.offer(item)
         }
     }
 
@@ -669,12 +693,24 @@ class WebRtcUdpRelay(
     @Volatile
     private var lastRxTimeMs = 0L
 
+    data class ProbeResult(
+        val sent: Int,
+        val received: Int,
+        val lossPct: Float,
+        val avgRttMs: Double?
+    )
+
     private val lifecycleLock = Any()
     private val suppressedAutoPinPeers = ConcurrentHashMap<String, Long>()
     private val txQueue = ArrayBlockingQueue<ByteArray>(48)
     private var rxThread: Thread? = null
     private var txThread: Thread? = null
     private var keepAliveThread: Thread? = null
+
+    private val probeIdCounter = java.util.concurrent.atomic.AtomicInteger(1)
+    @Volatile
+    private var activeProbeId: Int = -1
+    private val probeRttsMs = java.util.Collections.synchronizedList(mutableListOf<Long>())
 
     val isUdpPathActive: Boolean
         get() = udpConfirmed && (System.currentTimeMillis() - lastRxTimeMs) < 3500L
@@ -850,6 +886,33 @@ class WebRtcUdpRelay(
 
                         if (packet.length == 4) continue // keepalive
 
+                        // Intercept DTX recovery probe packets (0xFE/0xFD + 'P', disjoint from STUN/DTLS/RTP per RFC 7983)
+                        if (packet.length >= 16 && buffer[5] == PROBE_MAGIC_1) {
+                            val kind = buffer[4]
+                            if (kind == PROBE_REQ_BYTE) {
+                                val ack = ByteArray(16)
+                                System.arraycopy(buffer, 0, ack, 0, 4)
+                                ack[4] = PROBE_ACK_BYTE
+                                ack[5] = PROBE_MAGIC_1
+                                System.arraycopy(buffer, 6, ack, 6, 10)
+                                try {
+                                    s.send(DatagramPacket(ack, ack.size, srcAddr, remotePort))
+                                } catch (_: Exception) {}
+                                continue
+                            } else if (kind == PROBE_ACK_BYTE) {
+                                val ackId = ((buffer[6].toInt() and 0xFF) shl 8) or (buffer[7].toInt() and 0xFF)
+                                if (ackId == activeProbeId) {
+                                    var txMs = 0L
+                                    for (i in 0 until 8) {
+                                        txMs = (txMs shl 8) or (buffer[8 + i].toLong() and 0xFFL)
+                                    }
+                                    val rtt = (System.currentTimeMillis() - txMs).coerceAtLeast(0L)
+                                    probeRttsMs.add(rtt)
+                                }
+                                continue
+                            }
+                        }
+
                         val payload = ByteArray(packet.length - 4)
                         System.arraycopy(buffer, 4, payload, 0, payload.size)
                         onPacketReceived(payload)
@@ -917,6 +980,66 @@ class WebRtcUdpRelay(
         }
     }
 
+    /**
+     * Sends a short burst of full-size silent UDP probe packets (default 5 x 320 B) while DTX is
+     * silent to measure real link RTT and loss before pulling dynamic Opus bitrate back up.
+     */
+    fun runRecoveryProbe(
+        packetCount: Int = 5,
+        payloadBytes: Int = 320,
+        intervalMs: Long = 20L,
+        waitAfterMs: Long = 160L
+    ): ProbeResult? {
+        val s = socket ?: return null
+        val target = targetAddress ?: return null
+        if (!isRunning || !isUdpPathActive || packetCount <= 0) return null
+
+        val probeId = probeIdCounter.getAndIncrement() and 0xFFFF
+        probeRttsMs.clear()
+        activeProbeId = probeId
+
+        val totalLen = 4 + payloadBytes.coerceAtLeast(16)
+        val pktBuf = ByteArray(totalLen)
+        val token = authToken
+        pktBuf[0] = ((token ushr 24) and 0xFF).toByte()
+        pktBuf[1] = ((token ushr 16) and 0xFF).toByte()
+        pktBuf[2] = ((token ushr 8) and 0xFF).toByte()
+        pktBuf[3] = (token and 0xFF).toByte()
+        pktBuf[4] = PROBE_REQ_BYTE
+        pktBuf[5] = PROBE_MAGIC_1
+        pktBuf[6] = ((probeId ushr 8) and 0xFF).toByte()
+        pktBuf[7] = (probeId and 0xFF).toByte()
+
+        val dp = DatagramPacket(pktBuf, pktBuf.size, target, remotePort)
+        var sent = 0
+        try {
+            repeat(packetCount) { idx ->
+                if (!isRunning || socket !== s) return@repeat
+                val nowMs = System.currentTimeMillis()
+                for (i in 0 until 8) {
+                    pktBuf[8 + i] = ((nowMs ushr ((7 - i) * 8)) and 0xFFL).toByte()
+                }
+                try {
+                    s.send(dp)
+                    sent++
+                } catch (_: Exception) {}
+                if (idx < packetCount - 1) {
+                    try { Thread.sleep(intervalMs) } catch (_: InterruptedException) { return null }
+                }
+            }
+            if (sent == 0) return null
+            try { Thread.sleep(waitAfterMs) } catch (_: InterruptedException) { return null }
+        } finally {
+            activeProbeId = -1
+        }
+
+        val rtts = synchronized(probeRttsMs) { probeRttsMs.toList() }
+        val received = rtts.size.coerceAtMost(sent)
+        val lossPct = ((sent - received).toFloat() / sent.toFloat()) * 100f
+        val avgRtt = if (rtts.isNotEmpty()) rtts.average() else null
+        return ProbeResult(sent = sent, received = received, lossPct = lossPct, avgRttMs = avgRtt)
+    }
+
     fun stop() {
         stopAndAwait(500L)
     }
@@ -945,6 +1068,33 @@ class WebRtcUdpRelay(
         joinBounded(rx, deadlineMs)
         joinBounded(tx, deadlineMs)
         joinBounded(ka, deadlineMs)
+    }
+
+    companion object {
+        const val PROBE_REQ_BYTE: Byte = 0xFE.toByte()
+        const val PROBE_ACK_BYTE: Byte = 0xFD.toByte()
+        const val PROBE_MAGIC_1: Byte = 'P'.code.toByte()
+
+        internal fun buildProbePacketForTest(
+            token: Int,
+            probeId: Int,
+            txTimeMs: Long,
+            payloadBytes: Int = 320
+        ): ByteArray {
+            val out = ByteArray(4 + payloadBytes.coerceAtLeast(16))
+            out[0] = ((token ushr 24) and 0xFF).toByte()
+            out[1] = ((token ushr 16) and 0xFF).toByte()
+            out[2] = ((token ushr 8) and 0xFF).toByte()
+            out[3] = (token and 0xFF).toByte()
+            out[4] = PROBE_REQ_BYTE
+            out[5] = PROBE_MAGIC_1
+            out[6] = ((probeId ushr 8) and 0xFF).toByte()
+            out[7] = (probeId and 0xFF).toByte()
+            for (i in 0 until 8) {
+                out[8 + i] = ((txTimeMs ushr ((7 - i) * 8)) and 0xFFL).toByte()
+            }
+            return out
+        }
     }
 }
 

@@ -34,6 +34,11 @@ class MediaStreamer(private val context: Context) {
         val lostPacketsBefore: Int
     )
 
+    private class SpeakerDecoderState(
+        val decoder: OpusDecoder,
+        var lastSeqNum: Int = -1
+    )
+
     private val prefs = context.getSharedPreferences("ProxiTapSettings", Context.MODE_PRIVATE)
     private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
 
@@ -47,11 +52,28 @@ class MediaStreamer(private val context: Context) {
     @Volatile
     private var audioTrack: AudioTrack? = null
     @Volatile
+    private var oboePlayer: OboeAudioPlayer? = null
+    @Volatile
+    private var mediaEncoder: OpusEncoder? = null
+    @Volatile
+    private var groupEncoder: OpusEncoder? = null
+    private val speakerDecoders = ConcurrentHashMap<String, SpeakerDecoderState>()
+    @Volatile
     private var isMicrophoneCapture = false
     @Volatile
     private var preferredInputDevice: AudioDeviceInfo? = null
     @Volatile
     private var preferredOutputDevice: AudioDeviceInfo? = null
+
+    @Volatile
+    var mediaFrameMs: Int = prefs.getInt("media_frame_ms", 10).let { if (it == 5) 5 else 10 }
+    @Volatile
+    var mediaBitrateBps: Int = prefs.getInt("media_opus_bitrate", 160000).coerceIn(64000, 320000)
+    @Volatile
+    var mediaRedEnabled: Boolean = false
+    @Volatile
+    internal var activePlaybackBackend: String = "Inactive"
+        private set
 
     @Volatile
     private var isCapturing = false
@@ -90,6 +112,39 @@ class MediaStreamer(private val context: Context) {
     fun updateDtxSettings(enabled: Boolean, threshold: Float) {
         dtxEnabled = enabled
         dtxThreshold = threshold
+        groupEncoder?.setDtx(enabled)
+    }
+
+    fun updateMediaBitrate(bitrateBps: Int) {
+        val clamped = bitrateBps.coerceIn(64000, 320000)
+        mediaBitrateBps = clamped
+        mediaEncoder?.setBitrate(clamped)
+    }
+
+    fun updateGroupOpusBitrate(bitrateBps: Int) {
+        groupEncoder?.setBitrate(bitrateBps.coerceIn(12000, 96000))
+    }
+
+    fun updateGroupExpectedLoss(lossPerc: Int) {
+        groupEncoder?.setPacketLossPerc(lossPerc.coerceIn(0, 30))
+    }
+
+    internal fun getPlaybackHeadFrames(): Long {
+        oboePlayer?.let { return it.getFramesRead() }
+        return try {
+            audioTrack?.playbackHeadPosition?.toLong() ?: 0L
+        } catch (_: Exception) {
+            0L
+        }
+    }
+
+    internal fun getUnderrunCount(): Int {
+        oboePlayer?.let { return it.getXRunCount() }
+        return try {
+            audioTrack?.underrunCount ?: 0
+        } catch (_: Exception) {
+            0
+        }
     }
 
     fun setPreferredDevices(inputDevice: AudioDeviceInfo?, outputDevice: AudioDeviceInfo?) {
@@ -102,6 +157,11 @@ class MediaStreamer(private val context: Context) {
             }
         } catch (e: Exception) {
             Log.e("MediaStreamer", "Failed to set preferred input device on AudioRecord", e)
+        }
+        try {
+            oboePlayer?.setDeviceId(outputDevice?.id ?: 0)
+        } catch (e: Exception) {
+            Log.w("MediaStreamer", "Failed to set preferred output device on Oboe: ${e.message}")
         }
         try {
             audioTrack?.setPreferredDevice(outputDevice)
@@ -158,11 +218,6 @@ class MediaStreamer(private val context: Context) {
         onProjectionStopped: (() -> Unit)? = null,
         onAudioDataReceived: (ByteArray) -> Unit
     ) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
-            Log.e("MediaStreamer", "AudioPlaybackCapture requires Android 10+")
-            return
-        }
-
         val callback = object : MediaProjection.Callback() {
             override fun onStop() {
                 handleProjectionRevoked(projection, this)
@@ -218,6 +273,17 @@ class MediaStreamer(private val context: Context) {
                 try { record.release() } catch (_: Exception) {}
                 return
             }
+            val encoder = OpusEncoder.create(
+                sampleRate = SAMPLE_RATE,
+                channels = 2,
+                application = NativeOpus.OPUS_APPLICATION_RESTRICTED_LOWDELAY,
+                bitrateBps = mediaBitrateBps,
+                complexity = 5,
+                useInbandFec = false,
+                packetLossPerc = 0,
+                useDtx = false
+            )
+            mediaEncoder = encoder
             audioRecord = record
             isCapturing = true
             record.startRecording()
@@ -227,51 +293,114 @@ class MediaStreamer(private val context: Context) {
                     Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
                 } catch (_: Exception) {}
 
-                val buffer = ByteArray(frameSize)
+                val hint = PerformanceHintHelper(context, 10_000_000L)
+                val buffer = ByteArray(frameSize) // Always read 5ms (960 B) for zero-resync live 10ms<->5ms switch
+                val pcm10ms = ByteArray(frameSize * 2)
+                var hasPendingHalf = false
+                val encodedBuf = ByteArray(1024)
+                var prevEncoded: ByteArray? = null
+                var prevFrameMs = 10
                 var silentFrames = 0
                 var activeMusicSilentFrames = 0
                 var blockedHintSent = false
 
-                while (isCapturing) {
-                    val read = try {
-                        record.read(buffer, 0, buffer.size)
-                    } catch (_: Exception) {
-                        break
+                fun emitEncodedFrame(pcm: ByteArray, targetMs: Int) {
+                    val enc = encoder
+                    if (enc != null) {
+                        val samplesPerCh = if (targetMs == 5) 240 else 480
+                        val encodedLen = enc.encode(pcm, samplesPerCh, encodedBuf)
+                        if (encodedLen > 0) {
+                            val includeRed = mediaRedEnabled && prevEncoded != null
+                            val pkt = AudioPacketCodec.encodeMediaPacket(
+                                primaryFrameMs = targetMs,
+                                primaryOpus = encodedBuf,
+                                primaryLen = encodedLen,
+                                redFrameMs = if (includeRed) prevFrameMs else null,
+                                redOpus = if (includeRed) prevEncoded else null,
+                                redLen = if (includeRed) prevEncoded!!.size else 0
+                            )
+                            prevEncoded = encodedBuf.copyOf(encodedLen)
+                            prevFrameMs = targetMs
+                            onAudioDataReceived(pkt)
+                        }
+                    } else {
+                        onAudioDataReceived(pcm.copyOf())
                     }
-                    if (read > 0) {
-                        val isSilent = isDigitalSilence(buffer, length = read, peakThreshold = 2)
-                        if (isSilent) {
-                            silentFrames++
-                            // Check ~1x per second if media is actively playing on device yet capture sees zeros
-                            if (!blockedHintSent && silentFrames % 200 == 0) {
-                                val musicPlaying = try { audioManager.isMusicActive } catch (_: Exception) { false }
-                                if (musicPlaying) {
-                                    activeMusicSilentFrames += 200
-                                    if (activeMusicSilentFrames >= 800) {
-                                        blockedHintSent = true
-                                        onCaptureBlockedHint?.invoke()
+                }
+
+                try {
+                    while (isCapturing) {
+                        val read = try {
+                            record.read(buffer, 0, buffer.size)
+                        } catch (_: Exception) {
+                            break
+                        }
+                        if (read > 0) {
+                            val workStartNs = System.nanoTime()
+                            val isSilent = isDigitalSilence(buffer, length = read, peakThreshold = 2)
+                            if (isSilent) {
+                                silentFrames++
+                                if (!blockedHintSent && silentFrames % 200 == 0) {
+                                    val musicPlaying = try { audioManager.isMusicActive } catch (_: Exception) { false }
+                                    if (musicPlaying) {
+                                        activeMusicSilentFrames += 200
+                                        if (activeMusicSilentFrames >= 800) {
+                                            blockedHintSent = true
+                                            onCaptureBlockedHint?.invoke()
+                                        }
+                                    } else {
+                                        activeMusicSilentFrames = 0
                                     }
+                                }
+                                if (enableSilenceSuppression && silentFrames > 60) {
+                                    hasPendingHalf = false
+                                    prevEncoded = null
+                                    continue
+                                }
+                            } else {
+                                silentFrames = 0
+                                activeMusicSilentFrames = 0
+                            }
+
+                            val targetMs = if (mediaFrameMs == 5) 5 else 10
+                            if (read < frameSize || encoder == null) {
+                                hasPendingHalf = false
+                                onAudioDataReceived(buffer.copyOf(read))
+                            } else if (targetMs == 5) {
+                                if (hasPendingHalf) {
+                                    val firstHalf = pcm10ms.copyOf(frameSize)
+                                    hasPendingHalf = false
+                                    emitEncodedFrame(firstHalf, 5)
+                                }
+                                emitEncodedFrame(buffer, 5)
+                            } else {
+                                if (!hasPendingHalf) {
+                                    System.arraycopy(buffer, 0, pcm10ms, 0, frameSize)
+                                    hasPendingHalf = true
                                 } else {
-                                    activeMusicSilentFrames = 0
+                                    System.arraycopy(buffer, 0, pcm10ms, frameSize, frameSize)
+                                    hasPendingHalf = false
+                                    emitEncodedFrame(pcm10ms, 10)
                                 }
                             }
-                            if (enableSilenceSuppression && silentFrames > 60) {
-                                // After 300ms tail, suppress idle digital zero packets without allocating
-                                continue
-                            }
-                        } else {
-                            silentFrames = 0
-                            activeMusicSilentFrames = 0
+                            hint.reportActualWorkDuration(System.nanoTime() - workStartNs)
                         }
-                        onAudioDataReceived(buffer.copyOf(read))
                     }
+                } finally {
+                    hint.close()
                 }
             }, "ProxiTap-MediaCapture").apply { start() }
         }
     }
 
     @SuppressLint("MissingPermission")
-    fun startMicrophoneCapture(sampleRate: Int, onAudioDataReceived: (ByteArray) -> Unit) {
+    fun startMicrophoneCapture(
+        sampleRate: Int,
+        enableOpus: Boolean = false,
+        opusBitrateBps: Int = 32000,
+        onLocalRms: ((Float, Boolean) -> Unit)? = null,
+        onAudioDataReceived: (ByteArray) -> Unit
+    ) {
         val expectedGen = stopGen
         val format = AudioFormat.Builder()
             .setEncoding(AUDIO_FORMAT)
@@ -279,7 +408,8 @@ class MediaStreamer(private val context: Context) {
             .setChannelMask(CHANNEL_CONFIG_IN_MIC)
             .build()
 
-        val frameSize = (sampleRate * 1 * 2 * 0.02).toInt() // 20ms Mono PCM 16-bit
+        val frameSamples = (sampleRate * 0.02).toInt()
+        val frameSize = frameSamples * 2 // 20ms Mono PCM 16-bit
         val minBufSize = AudioRecord.getMinBufferSize(sampleRate, CHANNEL_CONFIG_IN_MIC, AUDIO_FORMAT)
         val recordBufSize = maxOf(minBufSize * 2, frameSize * 4)
 
@@ -329,6 +459,22 @@ class MediaStreamer(private val context: Context) {
             dtxEnabled = prefs.getBoolean("opus_dtx", true)
             dtxThreshold = prefs.getFloat("dtx_threshold", 50f)
 
+            val encoder = if (enableOpus) {
+                OpusEncoder.create(
+                    sampleRate = sampleRate,
+                    channels = 1,
+                    application = NativeOpus.OPUS_APPLICATION_VOIP,
+                    bitrateBps = opusBitrateBps,
+                    complexity = 5,
+                    useInbandFec = true,
+                    packetLossPerc = 5,
+                    useDtx = dtxEnabled
+                )
+            } else {
+                null
+            }
+            groupEncoder = encoder
+
             isCapturing = true
             record.startRecording()
 
@@ -337,7 +483,9 @@ class MediaStreamer(private val context: Context) {
                     Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
                 } catch (_: Exception) {}
 
+                val hint = PerformanceHintHelper(context, 20_000_000L)
                 val buffer = ByteArray(frameSize)
+                val encodedBuf = ByteArray(512)
                 var hangoverFrames = 0
                 val maxHangover = 30 // 30 * 20ms = 600ms hangover
 
@@ -349,22 +497,42 @@ class MediaStreamer(private val context: Context) {
                             break
                         }
                         if (read > 0) {
-                            if (dtxEnabled) {
-                                if (isVoiceSilenceRms(buffer, dtxThreshold, length = read)) {
+                            val workStartNs = System.nanoTime()
+                            val rms = AudioPacketCodec.computePcm16Rms(buffer, read)
+                            val isSilent = dtxEnabled && rms < dtxThreshold
+                            onLocalRms?.invoke(rms, !isSilent)
+
+                            val shouldSend = if (dtxEnabled) {
+                                if (isSilent) {
                                     if (hangoverFrames > 0) {
                                         hangoverFrames--
-                                        onAudioDataReceived(buffer.copyOf(read))
+                                        true
+                                    } else {
+                                        false
                                     }
                                 } else {
                                     hangoverFrames = maxHangover
-                                    onAudioDataReceived(buffer.copyOf(read))
+                                    true
                                 }
                             } else {
-                                onAudioDataReceived(buffer.copyOf(read))
+                                true
                             }
+
+                            if (shouldSend) {
+                                if (encoder != null && read == frameSize) {
+                                    val len = encoder.encode(buffer, frameSamples, encodedBuf)
+                                    if (len > 0) {
+                                        onAudioDataReceived(encodedBuf.copyOf(len))
+                                    }
+                                } else {
+                                    onAudioDataReceived(buffer.copyOf(read))
+                                }
+                            }
+                            hint.reportActualWorkDuration(System.nanoTime() - workStartNs)
                         }
                     }
                 } finally {
+                    hint.close()
                     try { ns?.release() } catch (_: Exception) {}
                     try { aec?.release() } catch (_: Exception) {}
                     try { agc?.release() } catch (_: Exception) {}
@@ -379,73 +547,82 @@ class MediaStreamer(private val context: Context) {
         enableMixer: Boolean = false
     ) {
         val expectedGen = stopGen
-        val channelOut = if (isMono) CHANNEL_CONFIG_OUT_MONO else CHANNEL_CONFIG_OUT
-        val format = AudioFormat.Builder()
-            .setEncoding(AUDIO_FORMAT)
-            .setSampleRate(sampleRate)
-            .setChannelMask(channelOut)
-            .build()
-
-        val attributesBuilder = AudioAttributes.Builder()
-            .setUsage(if (isMono) AudioAttributes.USAGE_VOICE_COMMUNICATION else AudioAttributes.USAGE_MEDIA)
-            .setContentType(if (isMono) AudioAttributes.CONTENT_TYPE_SPEECH else AudioAttributes.CONTENT_TYPE_MUSIC)
-
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            attributesBuilder.setAllowedCapturePolicy(AudioAttributes.ALLOW_CAPTURE_BY_NONE)
-        }
-        val attributes = attributesBuilder.build()
-
         val channels = if (isMono) 1 else 2
         val bytesPerFrame = channels * 2
-        val minBufSize = AudioTrack.getMinBufferSize(sampleRate, channelOut, AUDIO_FORMAT)
-        val minBufFrames = (minBufSize / bytesPerFrame).coerceAtLeast(1)
-
-        // Allocate 80ms ring capacity while capping active buffer watermark tightly (~20ms media / ~40ms group voice)
-        val capacityBytes = maxOf(minBufSize * 2, (sampleRate * 0.08 * bytesPerFrame).toInt())
-
-        val trackBuilder = AudioTrack.Builder()
-            .setAudioAttributes(attributes)
-            .setAudioFormat(format)
-            .setBufferSizeInBytes(capacityBytes)
-            .setTransferMode(AudioTrack.MODE_STREAM)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            trackBuilder.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
-        }
-
-        val track = trackBuilder.build()
         val minTargetMs = if (enableMixer) 40 else 20
-        var targetBufferMs = minTargetMs
-        val initialBufferFrames = (sampleRate * targetBufferMs / 1000).coerceIn(minBufFrames, track.bufferCapacityInFrames)
-        try {
-            track.bufferSizeInFrames = initialBufferFrames
-        } catch (_: Exception) {}
 
-        try {
-            preferredOutputDevice?.let { track.setPreferredDevice(it) }
-        } catch (e: Exception) {
-            Log.e("MediaStreamer", "Error setting initial preferred output device", e)
+        // Prefer Google Oboe (AAudio MMAP + ADPF) with lock-free ring buffer; fall back to AudioTrack if unavailable
+        val oboe = OboeAudioPlayer.create(
+            sampleRate = sampleRate,
+            channels = channels,
+            isVoice = isMono,
+            deviceId = preferredOutputDevice?.id ?: 0
+        )
+
+        val track: AudioTrack?
+        val minBufFrames: Int
+        if (oboe != null) {
+            track = null
+            minBufFrames = (sampleRate * minTargetMs / 1000).coerceAtLeast(1)
+        } else {
+            val channelOut = if (isMono) CHANNEL_CONFIG_OUT_MONO else CHANNEL_CONFIG_OUT
+            val format = AudioFormat.Builder()
+                .setEncoding(AUDIO_FORMAT)
+                .setSampleRate(sampleRate)
+                .setChannelMask(channelOut)
+                .build()
+
+            val attributes = AudioAttributes.Builder()
+                .setUsage(if (isMono) AudioAttributes.USAGE_VOICE_COMMUNICATION else AudioAttributes.USAGE_MEDIA)
+                .setContentType(if (isMono) AudioAttributes.CONTENT_TYPE_SPEECH else AudioAttributes.CONTENT_TYPE_MUSIC)
+                .setAllowedCapturePolicy(AudioAttributes.ALLOW_CAPTURE_BY_NONE)
+                .build()
+
+            val minBufSize = AudioTrack.getMinBufferSize(sampleRate, channelOut, AUDIO_FORMAT)
+            minBufFrames = (minBufSize / bytesPerFrame).coerceAtLeast(1)
+            val capacityBytes = maxOf(minBufSize * 2, (sampleRate * 0.08 * bytesPerFrame).toInt())
+
+            val built = AudioTrack.Builder()
+                .setAudioAttributes(attributes)
+                .setAudioFormat(format)
+                .setBufferSizeInBytes(capacityBytes)
+                .setTransferMode(AudioTrack.MODE_STREAM)
+                .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+                .build()
+
+            val initialBufferFrames = (sampleRate * minTargetMs / 1000).coerceIn(minBufFrames, built.bufferCapacityInFrames)
+            try { built.bufferSizeInFrames = initialBufferFrames } catch (_: Exception) {}
+            try { preferredOutputDevice?.let { built.setPreferredDevice(it) } } catch (e: Exception) {
+                Log.e("MediaStreamer", "Error setting initial preferred output device", e)
+            }
+            track = built
         }
+
         synchronized(lifecycleLock) {
             if (expectedGen != stopGen) {
-                try { track.release() } catch (_: Exception) {}
+                oboe?.close()
+                try { track?.release() } catch (_: Exception) {}
                 return
             }
+            oboePlayer = oboe
             audioTrack = track
+            activePlaybackBackend = oboe?.backendLabel ?: "AudioTrack Low-Latency"
             isPlaying = true
-            track.play()
+            track?.play()
 
             if (enableMixer) {
-                startGroupMixerPlaybackThread(track)
+                startGroupMixerPlaybackThread(oboe, track)
             } else {
                 val queue = ArrayBlockingQueue<RxAudioChunk>(16)
                 playbackQueue = queue
-                startMediaPlaybackThread(track, queue, isMono, sampleRate, bytesPerFrame, minBufFrames, minTargetMs)
+                startMediaPlaybackThread(oboe, track, queue, isMono, sampleRate, bytesPerFrame, minBufFrames, minTargetMs)
             }
         }
     }
 
     private fun startMediaPlaybackThread(
-        track: AudioTrack,
+        oboe: OboeAudioPlayer?,
+        track: AudioTrack?,
         queue: ArrayBlockingQueue<RxAudioChunk>,
         isMono: Boolean,
         sampleRate: Int,
@@ -458,202 +635,290 @@ class MediaStreamer(private val context: Context) {
                 Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
             } catch (_: Exception) {}
 
+            val hint = PerformanceHintHelper(context, 10_000_000L)
+            val mediaDecoder = OpusDecoder.create(sampleRate = sampleRate, channels = if (isMono) 1 else 2)
+            var decodedOut = ByteArray(480 * bytesPerFrame)
             var lastGoodFrame: ByteArray? = null
             var plcBuf = ByteArray(960)
             var targetBufferMs = minTargetMs
-            var lastKnownUnderruns = try { track.underrunCount } catch (_: Exception) { 0 }
+            var lastKnownUnderruns = getUnderrunCount()
             var lastUnderrunCheckMs = System.currentTimeMillis()
             var cleanSinceMs = System.currentTimeMillis()
 
-            while (isPlaying) {
-                try {
-                    val firstChunk = queue.poll(50, TimeUnit.MILLISECONDS) ?: continue
-                    val activeTrack = audioTrack ?: break
-
-                    val now = System.currentTimeMillis()
-                    if (now - lastUnderrunCheckMs >= 1500L) {
-                        lastUnderrunCheckMs = now
-                        val currentUnderruns = try { activeTrack.underrunCount } catch (_: Exception) { lastKnownUnderruns }
-                        if (now > routeSwitchCooldownUntil) {
-                            if (currentUnderruns > lastKnownUnderruns + 1) {
-                                targetBufferMs = (targetBufferMs + 5).coerceAtMost(50)
-                                val newFrames = (sampleRate * targetBufferMs / 1000).coerceIn(minBufFrames, activeTrack.bufferCapacityInFrames)
-                                try { activeTrack.bufferSizeInFrames = newFrames } catch (_: Exception) {}
-                                cleanSinceMs = now
-                            } else if ((now - cleanSinceMs) > 10_000L && targetBufferMs > minTargetMs) {
-                                targetBufferMs = (targetBufferMs - 5).coerceAtLeast(minTargetMs)
-                                val newFrames = (sampleRate * targetBufferMs / 1000).coerceIn(minBufFrames, activeTrack.bufferCapacityInFrames)
-                                try { activeTrack.bufferSizeInFrames = newFrames } catch (_: Exception) {}
-                                cleanSinceMs = now
-                            }
-                        } else {
-                            cleanSinceMs = now
-                        }
-                        lastKnownUnderruns = currentUnderruns
-                    }
-
-                    var chunkToWrite = firstChunk
-                    val queuedCount = queue.size
-
-                    // Extreme burst stall recovery (>45ms backed up in Kotlin queue): drain to latest 2 chunks & crossfade
-                    if (queuedCount > 9) {
-                        var prev = firstChunk
-                        var curr = queue.poll()
-                        while (curr != null) {
-                            val next = queue.poll()
-                            if (next == null) {
-                                val merged = crossfadeChunks(prev.data, curr.data, isMono)
-                                chunkToWrite = RxAudioChunk(merged, 0)
-                                break
-                            }
-                            prev = curr
-                            curr = next
-                        }
-                    } else if (queuedCount >= 3) {
-                        // Gentle click-free micro-resampling (~4% faster) to drain jitter bursts smoothly
-                        val inFrames = chunkToWrite.data.size / bytesPerFrame
-                        if (inFrames >= 20) {
-                            val outFrames = (inFrames - (inFrames / 24).coerceAtLeast(1)).coerceAtLeast(12)
-                            chunkToWrite = RxAudioChunk(
-                                resamplePcm16(chunkToWrite.data, outFrames, isMono),
-                                chunkToWrite.lostPacketsBefore
-                            )
-                        }
-                    }
-
-                    // 0ms Packet Loss Concealment (attenuated repeat of last frame before lost gap)
-                    val prevGood = lastGoodFrame
-                    if (chunkToWrite.lostPacketsBefore > 0 && prevGood != null && prevGood.size >= 2) {
-                        if (plcBuf.size < prevGood.size) {
-                            plcBuf = ByteArray(prevGood.size)
-                        }
-                        val plcCount = chunkToWrite.lostPacketsBefore.coerceAtMost(2)
-                        for (p in 0 until plcCount) {
-                            val gain = if (p == 0) 0.72f else 0.42f
-                            attenuatePcm16Into(prevGood, gain, plcBuf)
-                            activeTrack.write(plcBuf, 0, prevGood.size, AudioTrack.WRITE_BLOCKING)
-                        }
-                    }
-
-                    val data = chunkToWrite.data
-                    activeTrack.write(data, 0, data.size, AudioTrack.WRITE_BLOCKING)
-                    lastGoodFrame = data
-                } catch (_: InterruptedException) {
-                    break
-                } catch (e: Exception) {
-                    if (isPlaying) Log.w("MediaStreamer", "Playback loop error: ${e.message}")
+            fun writePcm(bytes: ByteArray, length: Int) {
+                if (oboe != null) {
+                    oboe.write(bytes, 0, length)
+                } else {
+                    track?.write(bytes, 0, length, AudioTrack.WRITE_BLOCKING)
                 }
+            }
+
+            try {
+                while (isPlaying) {
+                    try {
+                        val firstChunk = queue.poll(50, TimeUnit.MILLISECONDS) ?: continue
+                        val workStartNs = System.nanoTime()
+                        if (oboe == null && audioTrack == null) break
+
+                        val now = System.currentTimeMillis()
+                        if (track != null && now - lastUnderrunCheckMs >= 1500L) {
+                            lastUnderrunCheckMs = now
+                            val currentUnderruns = try { track.underrunCount } catch (_: Exception) { lastKnownUnderruns }
+                            if (now > routeSwitchCooldownUntil) {
+                                if (currentUnderruns > lastKnownUnderruns + 1) {
+                                    targetBufferMs = (targetBufferMs + 5).coerceAtMost(50)
+                                    val newFrames = (sampleRate * targetBufferMs / 1000).coerceIn(minBufFrames, track.bufferCapacityInFrames)
+                                    try { track.bufferSizeInFrames = newFrames } catch (_: Exception) {}
+                                    cleanSinceMs = now
+                                } else if ((now - cleanSinceMs) > 10_000L && targetBufferMs > minTargetMs) {
+                                    targetBufferMs = (targetBufferMs - 5).coerceAtLeast(minTargetMs)
+                                    val newFrames = (sampleRate * targetBufferMs / 1000).coerceIn(minBufFrames, track.bufferCapacityInFrames)
+                                    try { track.bufferSizeInFrames = newFrames } catch (_: Exception) {}
+                                    cleanSinceMs = now
+                                }
+                            } else {
+                                cleanSinceMs = now
+                            }
+                            lastKnownUnderruns = currentUnderruns
+                        }
+
+                        if (AudioPacketCodec.isMediaOpusPacket(firstChunk.data) && mediaDecoder != null) {
+                            val pkt = AudioPacketCodec.decodeMediaPacket(firstChunk.data)
+                            if (pkt != null) {
+                                val requiredBytes = maxOf(
+                                    pkt.primaryFrameSamples * bytesPerFrame,
+                                    (pkt.redFrameSamples ?: 0) * bytesPerFrame
+                                )
+                                if (decodedOut.size < requiredBytes) {
+                                    decodedOut = ByteArray(requiredBytes)
+                                }
+
+                                // 1-frame adaptive RED recovery for single packet drops (5-10ms recovery, 0 extra packets)
+                                if (firstChunk.lostPacketsBefore > 0) {
+                                    if (firstChunk.lostPacketsBefore >= 2 && pkt.redOpus != null && pkt.redFrameSamples != null) {
+                                        val plcSamples = mediaDecoder.decodePlc(pkt.redFrameSamples!!, decodedOut)
+                                        if (plcSamples > 0) writePcm(decodedOut, plcSamples * bytesPerFrame)
+                                    }
+                                    if (pkt.redOpus != null && pkt.redFrameSamples != null) {
+                                        val redSamples = mediaDecoder.decode(
+                                            pkt.redOpus,
+                                            pkt.redFrameSamples!!,
+                                            decodedOut
+                                        )
+                                        if (redSamples > 0) writePcm(decodedOut, redSamples * bytesPerFrame)
+                                    } else {
+                                        val plcCount = firstChunk.lostPacketsBefore.coerceAtMost(2)
+                                        repeat(plcCount) {
+                                            val plcSamples = mediaDecoder.decodePlc(pkt.primaryFrameSamples, decodedOut)
+                                            if (plcSamples > 0) writePcm(decodedOut, plcSamples * bytesPerFrame)
+                                        }
+                                    }
+                                }
+
+                                val primarySamples = mediaDecoder.decode(
+                                    pkt.primaryOpus,
+                                    pkt.primaryFrameSamples,
+                                    decodedOut
+                                )
+                                if (primarySamples > 0) {
+                                    val decodedLen = primarySamples * bytesPerFrame
+                                    val oboeQueuedFrames = oboe?.getQueuedFrames() ?: 0
+                                    val highWatermarkFrames = (sampleRate * 55) / 1000
+                                    val midWatermarkFrames = (sampleRate * 28) / 1000
+                                    if (primarySamples >= 24 && oboeQueuedFrames > highWatermarkFrames) {
+                                        val frameCopy = decodedOut.copyOf(decodedLen)
+                                        val outFrames = (primarySamples - (primarySamples / 16).coerceAtLeast(1)).coerceAtLeast(12)
+                                        val resampled = resamplePcm16(frameCopy, outFrames, isMono)
+                                        writePcm(resampled, resampled.size)
+                                    } else if (primarySamples >= 24 && (queue.size >= 4 || oboeQueuedFrames > midWatermarkFrames)) {
+                                        val frameCopy = decodedOut.copyOf(decodedLen)
+                                        val outFrames = (primarySamples - (primarySamples / 24).coerceAtLeast(1)).coerceAtLeast(12)
+                                        val resampled = resamplePcm16(frameCopy, outFrames, isMono)
+                                        writePcm(resampled, resampled.size)
+                                    } else {
+                                        writePcm(decodedOut, decodedLen)
+                                    }
+                                }
+                                hint.reportActualWorkDuration(System.nanoTime() - workStartNs)
+                                continue
+                            }
+                        }
+
+                        // Legacy raw PCM path (preserved for unit/integration test compatibility)
+                        var chunkToWrite = firstChunk
+                        val queuedCount = queue.size
+
+                        if (queuedCount > 9) {
+                            var prev = firstChunk
+                            var curr = queue.poll()
+                            while (curr != null) {
+                                val next = queue.poll()
+                                if (next == null) {
+                                    val merged = crossfadeChunks(prev.data, curr.data, isMono)
+                                    chunkToWrite = RxAudioChunk(merged, 0)
+                                    break
+                                }
+                                prev = curr
+                                curr = next
+                            }
+                        } else if (queuedCount >= 3) {
+                            val inFrames = chunkToWrite.data.size / bytesPerFrame
+                            if (inFrames >= 20) {
+                                val outFrames = (inFrames - (inFrames / 24).coerceAtLeast(1)).coerceAtLeast(12)
+                                chunkToWrite = RxAudioChunk(
+                                    resamplePcm16(chunkToWrite.data, outFrames, isMono),
+                                    chunkToWrite.lostPacketsBefore
+                                )
+                            }
+                        }
+
+                        val prevGood = lastGoodFrame
+                        if (chunkToWrite.lostPacketsBefore > 0 && prevGood != null && prevGood.size >= 2) {
+                            if (plcBuf.size < prevGood.size) {
+                                plcBuf = ByteArray(prevGood.size)
+                            }
+                            val plcCount = chunkToWrite.lostPacketsBefore.coerceAtMost(2)
+                            for (p in 0 until plcCount) {
+                                val gain = if (p == 0) 0.72f else 0.42f
+                                attenuatePcm16Into(prevGood, gain, plcBuf)
+                                writePcm(plcBuf, prevGood.size)
+                            }
+                        }
+
+                        val data = chunkToWrite.data
+                        writePcm(data, data.size)
+                        lastGoodFrame = data
+                        hint.reportActualWorkDuration(System.nanoTime() - workStartNs)
+                    } catch (_: InterruptedException) {
+                        break
+                    } catch (e: Exception) {
+                        if (isPlaying) Log.w("MediaStreamer", "Playback loop error: ${e.message}")
+                    }
+                }
+            } finally {
+                hint.close()
+                mediaDecoder?.close()
             }
         }, "ProxiTap-MediaPlayback").apply { start() }
     }
 
-    private fun startGroupMixerPlaybackThread(track: AudioTrack) {
+    private fun startGroupMixerPlaybackThread(oboe: OboeAudioPlayer?, track: AudioTrack?) {
         groupMixerThread = Thread({
             try {
                 Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
             } catch (_: Exception) {}
 
+            val hint = PerformanceHintHelper(context, 20_000_000L)
             val slotDurationNs = 20_000_000L
             val framesBuffer = ArrayList<ByteArray>(8)
             val emptyKeys = ArrayList<String>(8)
-            var mixAcc = IntArray(320)
-            var mixOut = ByteArray(640)
+            var mixAcc = IntArray(960)
+            var mixOut = ByteArray(1920)
             var nextSlotNs = 0L
 
-            while (isPlaying) {
-                try {
-                    framesBuffer.clear()
-                    emptyKeys.clear()
-                    var mixedBytes: ByteArray? = null
-                    var mixedLen = 0
+            try {
+                while (isPlaying) {
+                    try {
+                        framesBuffer.clear()
+                        emptyKeys.clear()
+                        var mixedBytes: ByteArray? = null
+                        var mixedLen = 0
 
-                    synchronized(mixerLock) {
-                        while (isPlaying && mixerQueues.values.none { it.isNotEmpty() }) {
-                            nextSlotNs = 0L
-                            mixerWaitingForData = true
-                            mixerLock.wait(25L)
-                        }
-                        mixerWaitingForData = false
-                        if (!isPlaying) return@Thread
-
-                        val nowNs = System.nanoTime()
-                        if (nextSlotNs == 0L || (nowNs - nextSlotNs) > slotDurationNs * 2L) {
-                            // Align first 20ms slot from initial arrival (or resync after >2-slot OS stall)
-                            nextSlotNs = nowNs + slotDurationNs
-                        }
-
-                        while (isPlaying) {
-                            val remainingNs = nextSlotNs - System.nanoTime()
-                            if (remainingNs <= 0L) break
-                            val waitMs = remainingNs / 1_000_000L
-                            val waitNanos = (remainingNs % 1_000_000L).toInt()
-                            mixerLock.wait(waitMs, waitNanos)
-                        }
-                        if (!isPlaying) return@Thread
-
-                        val afterWaitNs = System.nanoTime()
-                        nextSlotNs = if (afterWaitNs - nextSlotNs > slotDurationNs * 2L) {
-                            afterWaitNs + slotDurationNs
-                        } else {
-                            nextSlotNs + slotDurationNs
-                        }
-
-                        mixerQueues.forEach { (key, q) ->
-                            val frame = q.removeFirstOrNull()
-                            if (frame != null) {
-                                framesBuffer.add(frame)
+                        synchronized(mixerLock) {
+                            while (isPlaying && mixerQueues.values.none { it.isNotEmpty() }) {
+                                nextSlotNs = 0L
+                                mixerWaitingForData = true
+                                mixerLock.wait(25L)
                             }
-                            if (q.isEmpty()) {
-                                emptyKeys.add(key)
-                            }
-                        }
-                        for (i in 0 until emptyKeys.size) {
-                            val k = emptyKeys[i]
-                            val q = mixerQueues[k]
-                            if (q != null && q.isEmpty()) {
-                                mixerQueues.remove(k, q)
-                            }
-                        }
-                    }
+                            mixerWaitingForData = false
+                            if (!isPlaying) return@Thread
 
-                    if (framesBuffer.size == 1) {
-                        mixedBytes = framesBuffer[0]
-                        mixedLen = mixedBytes.size
-                    } else if (framesBuffer.size > 1) {
-                        val maxEvenBytes = framesBuffer.maxOf { it.size } and 0x7FFFFFFE
-                        if (maxEvenBytes > 0) {
-                            val sampleCount = maxEvenBytes / 2
-                            if (mixAcc.size < sampleCount) mixAcc = IntArray(sampleCount)
-                            if (mixOut.size < maxEvenBytes) mixOut = ByteArray(maxEvenBytes)
-                            Arrays.fill(mixAcc, 0, sampleCount, 0)
-                            for (fIdx in 0 until framesBuffer.size) {
-                                val frame = framesBuffer[fIdx]
-                                val count = minOf(sampleCount, frame.size / 2)
-                                for (s in 0 until count) {
-                                    val idx = s * 2
-                                    val sample = ((frame[idx + 1].toInt() shl 8) or (frame[idx].toInt() and 0xFF)).toShort().toInt()
-                                    mixAcc[s] += sample
+                            val nowNs = System.nanoTime()
+                            if (nextSlotNs == 0L || (nowNs - nextSlotNs) > slotDurationNs * 2L) {
+                                nextSlotNs = nowNs + slotDurationNs
+                            }
+
+                            while (isPlaying) {
+                                val remainingNs = nextSlotNs - System.nanoTime()
+                                if (remainingNs <= 0L) break
+                                val waitMs = remainingNs / 1_000_000L
+                                val waitNanos = (remainingNs % 1_000_000L).toInt()
+                                mixerLock.wait(waitMs, waitNanos)
+                            }
+                            if (!isPlaying) return@Thread
+
+                            val afterWaitNs = System.nanoTime()
+                            nextSlotNs = if (afterWaitNs - nextSlotNs > slotDurationNs * 2L) {
+                                afterWaitNs + slotDurationNs
+                            } else {
+                                nextSlotNs + slotDurationNs
+                            }
+
+                            mixerQueues.forEach { (key, q) ->
+                                val frame = q.removeFirstOrNull()
+                                if (frame != null) {
+                                    framesBuffer.add(frame)
+                                }
+                                if (q.isEmpty()) {
+                                    emptyKeys.add(key)
                                 }
                             }
-                            for (s in 0 until sampleCount) {
-                                val mixed = mixAcc[s].coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
-                                val idx = s * 2
-                                mixOut[idx] = (mixed and 0xFF).toByte()
-                                mixOut[idx + 1] = ((mixed ushr 8) and 0xFF).toByte()
+                            for (i in 0 until emptyKeys.size) {
+                                val k = emptyKeys[i]
+                                val q = mixerQueues[k]
+                                if (q != null && q.isEmpty()) {
+                                    mixerQueues.remove(k, q)
+                                }
                             }
-                            mixedBytes = mixOut
-                            mixedLen = maxEvenBytes
                         }
-                    }
 
-                    if (mixedBytes != null && mixedLen > 0) {
-                        track.write(mixedBytes, 0, mixedLen, AudioTrack.WRITE_BLOCKING)
+                        val workStartNs = System.nanoTime()
+                        if (framesBuffer.size == 1) {
+                            mixedBytes = framesBuffer[0]
+                            mixedLen = mixedBytes.size
+                        } else if (framesBuffer.size > 1) {
+                            val maxEvenBytes = framesBuffer.maxOf { it.size } and 0x7FFFFFFE
+                            if (maxEvenBytes > 0) {
+                                val sampleCount = maxEvenBytes / 2
+                                if (mixAcc.size < sampleCount) mixAcc = IntArray(sampleCount)
+                                if (mixOut.size < maxEvenBytes) mixOut = ByteArray(maxEvenBytes)
+                                Arrays.fill(mixAcc, 0, sampleCount, 0)
+                                for (fIdx in 0 until framesBuffer.size) {
+                                    val frame = framesBuffer[fIdx]
+                                    val count = minOf(sampleCount, frame.size / 2)
+                                    for (s in 0 until count) {
+                                        val idx = s * 2
+                                        val sample = ((frame[idx + 1].toInt() shl 8) or (frame[idx].toInt() and 0xFF)).toShort().toInt()
+                                        mixAcc[s] += sample
+                                    }
+                                }
+                                for (s in 0 until sampleCount) {
+                                    val mixed = mixAcc[s].coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+                                    val idx = s * 2
+                                    mixOut[idx] = (mixed and 0xFF).toByte()
+                                    mixOut[idx + 1] = ((mixed ushr 8) and 0xFF).toByte()
+                                }
+                                mixedBytes = mixOut
+                                mixedLen = maxEvenBytes
+                            }
+                        }
+
+                        if (mixedBytes != null && mixedLen > 0) {
+                            if (oboe != null) {
+                                oboe.write(mixedBytes, 0, mixedLen)
+                            } else {
+                                track?.write(mixedBytes, 0, mixedLen, AudioTrack.WRITE_BLOCKING)
+                            }
+                        }
+                        hint.reportActualWorkDuration(System.nanoTime() - workStartNs)
+                    } catch (_: InterruptedException) {
+                        break
+                    } catch (e: Exception) {
+                        if (isPlaying) Log.w("MediaStreamer", "Mixer playback error: ${e.message}")
                     }
-                } catch (_: InterruptedException) {
-                    break
-                } catch (e: Exception) {
-                    if (isPlaying) Log.w("MediaStreamer", "Mixer playback error: ${e.message}")
                 }
+            } finally {
+                hint.close()
             }
         }, "ProxiTap-GroupMixer").apply { start() }
     }
@@ -686,10 +951,60 @@ class MediaStreamer(private val context: Context) {
         }
     }
 
+    fun playEncodedGroupAudio(speakerKey: String, seqNum: Int, opusBytes: ByteArray) {
+        if (!isPlaying || opusBytes.isEmpty()) return
+        val state = speakerDecoders[speakerKey] ?: run {
+            val dec = OpusDecoder.create(sampleRate = SAMPLE_RATE, channels = 1) ?: return
+            val created = SpeakerDecoderState(dec)
+            val prev = speakerDecoders.putIfAbsent(speakerKey, created)
+            if (prev != null) {
+                dec.close()
+                prev
+            } else {
+                created
+            }
+        }
+
+        val frameSamples = 960 // 20ms @ 48kHz
+        val prevSeq = state.lastSeqNum
+        if (prevSeq >= 0) {
+            var diff = (seqNum - ((prevSeq + 1) and 0xFFFF))
+            if (diff < -32768) diff += 65536
+            if (diff > 32768) diff -= 65536
+            if (diff < 0 && diff > -500) {
+                // Drop duplicate or stale out-of-order frame (e.g. UDP + WS overlap)
+                return
+            }
+            if (diff == 1) {
+                val fecOut = ByteArray(frameSamples * 2)
+                val fecSamples = state.decoder.decodeFec(opusBytes, frameSamples, fecOut)
+                if (fecSamples > 0) {
+                    playPeerAudioData(speakerKey, if (fecSamples == frameSamples) fecOut else fecOut.copyOf(fecSamples * 2))
+                }
+            } else if (diff in 2..3) {
+                repeat((diff - 1).coerceAtMost(2)) {
+                    val plcOut = ByteArray(frameSamples * 2)
+                    val plcSamples = state.decoder.decodePlc(frameSamples, plcOut)
+                    if (plcSamples > 0) {
+                        playPeerAudioData(speakerKey, if (plcSamples == frameSamples) plcOut else plcOut.copyOf(plcSamples * 2))
+                    }
+                }
+            }
+        }
+        state.lastSeqNum = seqNum
+
+        val pcmOut = ByteArray(frameSamples * 2)
+        val decodedSamples = state.decoder.decode(opusBytes, frameSamples, pcmOut)
+        if (decodedSamples > 0) {
+            playPeerAudioData(speakerKey, if (decodedSamples == frameSamples) pcmOut else pcmOut.copyOf(decodedSamples * 2))
+        }
+    }
+
     fun removePeerAudio(speakerKey: String) {
         synchronized(mixerLock) {
             mixerQueues.remove(speakerKey)
         }
+        speakerDecoders.remove(speakerKey)?.decoder?.close()
     }
 
     fun stop() {
@@ -702,6 +1017,10 @@ class MediaStreamer(private val context: Context) {
         val mixer: Thread?
         val recToRelease: AudioRecord?
         val trackToRelease: AudioTrack?
+        val oboeToClose: OboeAudioPlayer?
+        val mediaEncToClose: OpusEncoder?
+        val groupEncToClose: OpusEncoder?
+        val decodersToClose: List<OpusDecoder>
         val projToStop: MediaProjection?
         val cbToUnregister: MediaProjection.Callback?
 
@@ -709,6 +1028,7 @@ class MediaStreamer(private val context: Context) {
             stopGen++
             isCapturing = false
             isPlaying = false
+            activePlaybackBackend = "Inactive"
             onProjectionStoppedCallback = null
 
             synchronized(mixerLock) {
@@ -735,6 +1055,14 @@ class MediaStreamer(private val context: Context) {
             audioRecord = null
             trackToRelease = audioTrack
             audioTrack = null
+            oboeToClose = oboePlayer
+            oboePlayer = null
+            mediaEncToClose = mediaEncoder
+            mediaEncoder = null
+            groupEncToClose = groupEncoder
+            groupEncoder = null
+            decodersToClose = speakerDecoders.values.map { it.decoder }
+            speakerDecoders.clear()
             playbackQueue = null
 
             projToStop = mediaProjection
@@ -748,6 +1076,10 @@ class MediaStreamer(private val context: Context) {
         joinBounded(play, deadlineMs)
         joinBounded(mixer, deadlineMs)
 
+        oboeToClose?.close()
+        mediaEncToClose?.close()
+        groupEncToClose?.close()
+        decodersToClose.forEach { it.close() }
         try { recToRelease?.release() } catch (_: Exception) {}
         try { trackToRelease?.release() } catch (_: Exception) {}
         if (projToStop != null) {

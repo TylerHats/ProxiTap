@@ -28,29 +28,38 @@ fun SettingsScreen(
     var bluetoothMic by remember { mutableStateOf(prefs.getBoolean("bluetooth_mic", true)) }
     var hardwarePtt by remember { mutableStateOf(prefs.getBoolean("hardware_ptt", false)) }
     
-    val bitrateOptions = remember { listOf(8000, 16000, 24000, 32000, 48000, 64000, 128000, 256000) }
+    val bitrateOptions = remember { listOf(8000, 16000, 24000, 32000, 48000, 64000, 96000, 128000) }
     var currentBitrateIndex by remember {
-        val currentBitrate = prefs.getInt("opus_bitrate", 64000)
+        val currentBitrate = prefs.getInt("opus_bitrate", 128000).coerceIn(8000, 128000)
         val exactIdx = bitrateOptions.indexOf(currentBitrate)
         val idx = if (exactIdx != -1) {
             exactIdx
         } else {
-            bitrateOptions.indexOfFirst { it >= currentBitrate }.takeIf { it != -1 } ?: 5
+            bitrateOptions.indexOfFirst { it >= currentBitrate }.takeIf { it != -1 } ?: (bitrateOptions.size - 1)
         }
-        mutableStateOf(idx.toFloat())
+        mutableFloatStateOf(idx.toFloat())
     }
     var dynamicBitrateEnabled by remember { mutableStateOf(prefs.getBoolean("dynamic_bitrate_enabled", true)) }
-    
-    val sampleRateOptions = remember { listOf(8000, 16000, 32000, 44100) }
-    var currentSampleRateIndex by remember {
-        val currentRate = prefs.getInt("group_sample_rate", 16000)
-        val idx = sampleRateOptions.indexOf(currentRate)
-        mutableStateOf(if (idx != -1) idx.toFloat() else 1f)
+    var opusLowLatency10ms by remember { mutableStateOf(prefs.getBoolean("opus_low_latency_10ms", false)) }
+
+    var media5msEnabled by remember { mutableStateOf(prefs.getInt("media_frame_ms", 10) == 5) }
+    val mediaBitrateOptions = remember { listOf(96000, 128000, 160000, 192000, 256000) }
+    var currentMediaBitrateIndex by remember {
+        val currentRate = prefs.getInt("media_opus_bitrate", 160000)
+        val idx = mediaBitrateOptions.indexOfFirst { it >= currentRate }.takeIf { it != -1 } ?: 2
+        mutableFloatStateOf(idx.toFloat())
+    }
+
+    val groupBitrateOptions = remember { listOf(16000, 24000, 32000, 48000) }
+    var currentGroupBitrateIndex by remember {
+        val currentRate = prefs.getInt("group_opus_bitrate", 32000)
+        val idx = groupBitrateOptions.indexOfFirst { it >= currentRate }.takeIf { it != -1 } ?: 2
+        mutableFloatStateOf(idx.toFloat())
     }
     
-    var maxParticipants by remember { mutableStateOf(prefs.getInt("max_participants", 4)) }
+    var maxParticipants by remember { mutableIntStateOf(prefs.getInt("max_participants", 4)) }
     var opusDtx by remember { mutableStateOf(prefs.getBoolean("opus_dtx", true)) }
-    var dtxThreshold by remember { mutableStateOf(prefs.getFloat("dtx_threshold", 50f)) }
+    var dtxThreshold by remember { mutableFloatStateOf(prefs.getFloat("dtx_threshold", 50f)) }
     var displayName by remember { mutableStateOf(prefs.getString("display_name", android.os.Build.MODEL) ?: android.os.Build.MODEL) }
 
     DisposableEffect(prefs) {
@@ -62,18 +71,25 @@ fun SettingsScreen(
                 "opus_dtx" -> opusDtx = prefs.getBoolean(key, true)
                 "dtx_threshold" -> dtxThreshold = prefs.getFloat(key, 50f)
                 "dynamic_bitrate_enabled" -> dynamicBitrateEnabled = prefs.getBoolean(key, true)
+                "opus_low_latency_10ms" -> opusLowLatency10ms = prefs.getBoolean(key, false)
+                "media_frame_ms" -> media5msEnabled = prefs.getInt(key, 10) == 5
+                "media_opus_bitrate" -> {
+                    val rateVal = prefs.getInt(key, 160000)
+                    val idx = mediaBitrateOptions.indexOf(rateVal)
+                    if (idx != -1) currentMediaBitrateIndex = idx.toFloat()
+                }
                 "opus_bitrate" -> {
-                    val bitrateVal = prefs.getInt(key, 64000)
+                    val bitrateVal = prefs.getInt(key, 128000)
                     val idx = bitrateOptions.indexOf(bitrateVal)
                     if (idx != -1) {
                         currentBitrateIndex = idx.toFloat()
                     }
                 }
-                "group_sample_rate" -> {
-                    val rateVal = prefs.getInt(key, 16000)
-                    val idx = sampleRateOptions.indexOf(rateVal)
+                "group_opus_bitrate" -> {
+                    val rateVal = prefs.getInt(key, 32000)
+                    val idx = groupBitrateOptions.indexOf(rateVal)
                     if (idx != -1) {
-                        currentSampleRateIndex = idx.toFloat()
+                        currentGroupBitrateIndex = idx.toFloat()
                     }
                 }
                 "max_participants" -> maxParticipants = prefs.getInt(key, 4)
@@ -115,9 +131,9 @@ fun SettingsScreen(
             ) {
                 Text(
                     text = if (isGroupVoice) {
-                        "Group Voice Active: Running high-efficiency WebSocket group audio. WebRTC constraints are bypassed."
+                        "Group Voice Active: 48 kHz Opus VoIP with built-in in-band FEC over Direct UDP (WS fallback)."
                     } else {
-                        "Media Lobby Active: Audio processing is completely bypassed to stream system audio. WebRTC settings are hidden."
+                        "Media Lobby Active: Stereo Opus CELT (low-delay) over Direct UDP with adaptive 1-frame RED."
                     },
                     modifier = Modifier.padding(16.dp),
                     color = MaterialTheme.colorScheme.onPrimaryContainer,
@@ -276,14 +292,40 @@ fun SettingsScreen(
                 
                 Spacer(modifier = Modifier.height(16.dp))
 
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Ultra-Low Latency (10ms frames)")
+                        Text(
+                            text = "Uses 10ms WebRTC Opus frames instead of 20ms (renegotiates live)",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(
+                        checked = opusLowLatency10ms,
+                        onCheckedChange = {
+                            opusLowLatency10ms = it
+                            prefs.edit().putBoolean("opus_low_latency_10ms", it).apply()
+                        },
+                        enabled = isHost,
+                        modifier = Modifier.testTag("switch_opus_low_latency_10ms")
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(16.dp))
+
                 Column(modifier = Modifier.fillMaxWidth()) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
-                        Text("Opus Bitrate (Quality)")
+                        Text(if (dynamicBitrateEnabled) "Max Opus Bitrate (Ceiling)" else "Opus Bitrate (Quality)")
                         val currentBitrateVal = bitrateOptions[currentBitrateIndex.roundToInt()]
-                        val label = if (currentBitrateVal < 1000) "$currentBitrateVal bps" else "${currentBitrateVal / 1000} kbps"
+                        val label = "${currentBitrateVal / 1000} kbps"
                         Text(label, color = MaterialTheme.colorScheme.primary)
                     }
                     Slider(
@@ -298,11 +340,11 @@ fun SettingsScreen(
                         },
                         valueRange = 0f..7f,
                         steps = 6,
-                        enabled = isHost && !dynamicBitrateEnabled
+                        enabled = isHost
                     )
                     Text(
-                        text = if (dynamicBitrateEnabled) "Managed automatically based on connection quality."
-                               else "Snaps to: 8, 16, 24, 32, 48, 64, 128, or 256 kbps.",
+                        text = if (dynamicBitrateEnabled) "Auto-scales up to this ceiling (8-128 kbps) with silent DTX recovery probes."
+                               else "Snaps to: 8, 16, 24, 32, 48, 64, 96, or 128 kbps.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -313,39 +355,99 @@ fun SettingsScreen(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
-                        Text("Group Audio Quality")
-                        val currentRateVal = sampleRateOptions[currentSampleRateIndex.roundToInt()]
+                        Text("Group Audio Quality (Opus 48 kHz)")
+                        val currentRateVal = groupBitrateOptions[currentGroupBitrateIndex.roundToInt()]
                         val rateLabel = when (currentRateVal) {
-                            8000 -> "Low (8 kHz)"
-                            16000 -> "Medium (16 kHz)"
-                            32000 -> "High (32 kHz)"
-                            44100 -> "Ultra (44.1 kHz)"
-                            else -> "$currentRateVal Hz"
+                            16000 -> "Low (16 kbps)"
+                            24000 -> "Medium (24 kbps)"
+                            32000 -> "High (32 kbps)"
+                            48000 -> "Ultra (48 kbps)"
+                            else -> "${currentRateVal / 1000} kbps"
                         }
                         Text(rateLabel, color = MaterialTheme.colorScheme.primary)
                     }
                     Slider(
-                        value = currentSampleRateIndex,
+                        value = currentGroupBitrateIndex,
                         onValueChange = { 
-                            currentSampleRateIndex = it
+                            currentGroupBitrateIndex = it
                         },
                         onValueChangeFinished = {
-                            val index = currentSampleRateIndex.roundToInt()
-                            val selectedRate = sampleRateOptions[index]
-                            prefs.edit().putInt("group_sample_rate", selectedRate).apply()
+                            val index = currentGroupBitrateIndex.roundToInt()
+                            val selectedRate = groupBitrateOptions[index]
+                            prefs.edit().putInt("group_opus_bitrate", selectedRate).apply()
                         },
                         valueRange = 0f..3f,
                         steps = 2,
                         enabled = isHost
                     )
                     Text(
-                        text = "Lower rates use significantly less bandwidth and improve range.",
+                        text = "48 kHz Opus VoIP with built-in FEC (8x-24x less bandwidth than raw PCM).",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
             }
             
+            Spacer(modifier = Modifier.height(16.dp))
+        }
+
+        if (isMediaLobby && !isGroupVoice) {
+            Text("Media Streaming Settings", style = MaterialTheme.typography.titleMedium)
+            Spacer(modifier = Modifier.height(16.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Ultra-Low Latency Media (5ms frames)")
+                    Text(
+                        text = "Live switch (no resync): 5ms (~7.5ms delay) vs 10ms default (halves Wi-Fi packets)",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Switch(
+                    checked = media5msEnabled,
+                    onCheckedChange = {
+                        media5msEnabled = it
+                        prefs.edit().putInt("media_frame_ms", if (it) 5 else 10).apply()
+                    },
+                    enabled = isHost,
+                    modifier = Modifier.testTag("switch_media_5ms")
+                )
+            }
+
+            Spacer(modifier = Modifier.height(16.dp))
+
+            Column(modifier = Modifier.fillMaxWidth()) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text("Media Opus Bitrate")
+                    val mbps = mediaBitrateOptions[currentMediaBitrateIndex.roundToInt()] / 1000
+                    Text("$mbps kbps", color = MaterialTheme.colorScheme.primary)
+                }
+                Slider(
+                    value = currentMediaBitrateIndex,
+                    onValueChange = { currentMediaBitrateIndex = it },
+                    onValueChangeFinished = {
+                        val selected = mediaBitrateOptions[currentMediaBitrateIndex.roundToInt()]
+                        prefs.edit().putInt("media_opus_bitrate", selected).apply()
+                    },
+                    valueRange = 0f..4f,
+                    steps = 3,
+                    enabled = isHost
+                )
+                Text(
+                    text = "Stereo Opus CELT (48 kHz) with automatic 1-frame RED when packet loss > 1%.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+
             Spacer(modifier = Modifier.height(16.dp))
         }
 

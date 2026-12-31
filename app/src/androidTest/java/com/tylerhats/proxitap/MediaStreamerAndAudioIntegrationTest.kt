@@ -52,16 +52,12 @@ class MediaStreamerAndAudioIntegrationTest {
 
         try {
             streamer.startPlayback(isMono = true, sampleRate = 16000, enableMixer = true)
-            val trackField = MediaStreamer::class.java.getDeclaredField("audioTrack")
-            trackField.isAccessible = true
-            val track = trackField.get(streamer) as AudioTrack
-
             val queuesField = MediaStreamer::class.java.getDeclaredField("mixerQueues")
             queuesField.isAccessible = true
             @Suppress("UNCHECKED_CAST")
             val queues = queuesField.get(streamer) as ConcurrentHashMap<String, ArrayDeque<ByteArray>>
 
-            val baseHead = track.playbackHeadPosition
+            val baseHead = streamer.getPlaybackHeadFrames()
             // Feed 12 pairs of staggered 20ms frames over ~240ms (A at 0,20,40...; B at 10,30,50...)
             // then wait 320ms to drain all queued frames.
             // 12 mixed slots = 3,840 samples; 2x sequential playout = ~7,680 samples!
@@ -72,7 +68,7 @@ class MediaStreamerAndAudioIntegrationTest {
                 Thread.sleep(10)
             }
             Thread.sleep(320)
-            val playedSamples = track.playbackHeadPosition - baseHead
+            val playedSamples = streamer.getPlaybackHeadFrames() - baseHead
             assertTrue(
                 "Expected ~3840 samples (1x real-time mixed); got $playedSamples samples (2x sequential playout bug if >5200)",
                 playedSamples in 3000..5200

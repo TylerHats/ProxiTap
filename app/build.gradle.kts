@@ -18,7 +18,7 @@ android {
 
     defaultConfig {
         applicationId = "dev.hatsthings.proxitap"
-        minSdk = 34
+        minSdk = 36
         targetSdk = 36
         versionCode = 7
         versionName = "3.3.0"
@@ -28,7 +28,29 @@ android {
             useSupportLibrary = true
         }
         ndk {
+            abiFilters += listOf("arm64-v8a", "x86_64")
             debugSymbolLevel = "FULL"
+        }
+        externalNativeBuild {
+            cmake {
+                arguments += listOf(
+                    "-DANDROID_STL=c++_shared",
+                    "-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON",
+                    "-DOPUS_BUILD_PROGRAMS=OFF",
+                    "-DOPUS_BUILD_TESTING=OFF",
+                    "-DOPUS_INSTALL_PKG_CONFIG_MODULE=OFF",
+                    "-DOPUS_INSTALL_CMAKE_CONFIG_MODULE=OFF"
+                )
+                cFlags += listOf("-O3")
+                cppFlags += listOf("-O3", "-std=c++17")
+            }
+        }
+    }
+
+    externalNativeBuild {
+        cmake {
+            path = file("src/main/cpp/CMakeLists.txt")
+            version = "3.22.1"
         }
     }
 
@@ -61,6 +83,7 @@ android {
     }
     buildFeatures {
         compose = true
+        prefab = true
     }
 }
 
@@ -113,6 +136,9 @@ dependencies {
     implementation("androidx.compose.material3:material3")
     implementation("androidx.navigation:navigation-compose:2.10.2")
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.8.2")
+
+    // Google Oboe (Apache 2.0) low-latency AAudio MMAP playback via Prefab
+    implementation("com.google.oboe:oboe:1.9.3")
 
     // WebRTC (Stream's build of Google's WebRTC)
     implementation("io.getstream:stream-webrtc-android:1.3.10")

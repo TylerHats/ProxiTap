@@ -17,13 +17,13 @@ ProxiTap is a decentralized peer-to-peer communication and media-sharing app for
 
 * **Decentralized Peer-to-Peer Networking**: Connect directly using Android **Wi-Fi Aware (NAN)** with Instant Communication Mode, or **Local Hotspot Mode** for maximum device compatibility.
 * **Resilient Handshake & Seamless Session Lifecycle**: Automatically retries Wi-Fi Aware discovery, NDP data-path negotiation (`RESET_NDP`), WebSocket signaling, and WebRTC ICE handshakes with live status toasts—and cleanly tears down calls so you can leave and join new lobbies without restarting the app.
-* **High-Range 1-on-1 WebRTC Voice**: Ultra-low-latency bidirectional voice calls tunneled over direct UDP (`port 8086`, DSCP EF) with ordered WebSocket fallback, Opus in-band FEC, hardware Acoustic Echo Cancellation (AEC), Noise Suppression (NS), and Discontinuous Transmission (DTX).
-* **Group Voice Multi-Speaker Mixer**: Low-overhead group calls featuring per-speaker audio tagging, simultaneous multi-speaker PCM mixing, AGC, and full mute control.
-* **Imperceptible-Delay Stereo Media Sharing**: Listen or watch together over **1-on-1 Mono**, **1-on-1 Bi-Directional**, or **Group Broadcast** lobbies with **5ms** unfragmented 48 kHz 16-bit Stereo PCM UDP frames (`port 8085`), ~20ms FastTrack playout, underrun auto-tuning, click-free micro-resampling, 0ms Packet Loss Concealment (PLC), and idle silence suppression.
+* **High-Range 1-on-1 WebRTC Voice**: Ultra-low-latency bidirectional voice calls tunneled over direct UDP (`port 8086`, DSCP EF) with ordered WebSocket fallback, Opus in-band FEC (**8–128 kbps** auto-scaling), optional **10 ms low-latency frames**, active full-size silent **DTX recovery probes**, hardware Acoustic Echo Cancellation (AEC), Noise Suppression (NS), and Discontinuous Transmission (DTX).
+* **Group Voice Multi-Speaker Mixer**: **48 kHz Opus VoIP** (`16–48 kbps`) with built-in in-band FEC, per-speaker audio tagging & speaking indicators, simultaneous multi-speaker mixing, Direct UDP (`port 8085`) with WebSocket fallback, AGC, and full mute control.
+* **Imperceptible-Delay Stereo Media Sharing**: Listen or watch together over **1-on-1 Mono**, **1-on-1 Bi-Directional**, or **Group Broadcast** lobbies with **48 kHz Stereo Opus `RESTRICTED_LOWDELAY` (CELT)** over Direct UDP (`port 8085`), live zero-resync switching between **10 ms (default)** and **5 ms (ultra-low)** frames, **adaptive 1-frame piggybacked RED** when loss > 1%, **Google Oboe (AAudio MMAP)** + **ADPF** playback, Opus native PLC, and idle silence suppression.
 * **Smart Headphone & Earbud Routing**: Automatically detects Bluetooth (Classic SCO/A2DP & LE Audio), USB-C, and 3.5mm wired earbuds/headphones with mid-call hot-plug support, routing playback and mic capture appropriately and allowing one-tap cycling between **Earbuds**, **Speaker**, and **Earpiece**.
 * **Bluetooth / Earbud Push-To-Talk (PTT)**: Scoped cleanly to active voice calls; intercepts headset/earbud media buttons (`MediaSession`) to toggle mute without accessibility services or interfering with media playback.
 * **Hardened Local Security**: Protects lobbies with PBKDF2-HMAC-SHA256 NAN Pairwise Master Keys (PMKs), SHA-256 PIN verification across both NAN and Hotspot signaling, Wi-Fi Aware link-local address isolation, and authenticated UDP headers.
-* **Dynamic Bitrate Scaling & Diagnostics**: Smoothly scales WebRTC Opus encoding between **8 kbps** and **256 kbps** using EMA-smoothed RTT and packet loss with color-coded signal bars.
+* **Dynamic Bitrate Scaling & Diagnostics**: Smoothly scales WebRTC Opus encoding between **8 kbps** and **128 kbps** using EMA-smoothed RTT and packet loss with active silent DTX recovery probes and color-coded signal bars.
 * **Integrated Web Player & Share Sheet Support**: Open media links via **Share → ProxiTap Web Player** from apps like TikTok, YouTube, or SoundCloud (or browse directly with desktop UA spoofing and persistent cookies) to ensure clean system audio capture even when native third-party apps restrict recording.
 
 ---
@@ -86,7 +86,7 @@ ProxiTap is a decentralized peer-to-peer communication and media-sharing app for
 ## 🛠 Setup & Installation
 
 1. Download the latest APK from the [Releases](https://github.com/TylerHats/ProxiTap/releases) page.
-2. Install the APK on your Android device (requires Android 14 / API 34+, targets Android 16 / API 36).
+2. Install the APK on your Android device (requires Android 16 / API 36+).
 3. **Permissions Required**:
    * **Nearby Wi-Fi Devices & Location**: Required by Android to discover and connect to nearby Wi-Fi Aware / Hotspot peers.
    * **Record Audio**: Required for voice call microphone capture and system media projection audio capture.
@@ -103,6 +103,8 @@ ProxiTap is licensed under the **GNU General Public License v3.0 or later (`GPL-
 See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for full dependency license details.
 
 ### Open-Source Libraries
+- **Opus (`libopus 1.5.2`)** (BSD 3-Clause)
+- **Google Oboe** (`com.google.oboe:oboe`, Apache 2.0)
 - **WebRTC** (`stream-webrtc-android`, Apache 2.0; underlying WebRTC BSD 3-Clause)
 - **Jetpack Compose, AndroidX & Kotlin/Ktor** (Apache 2.0)
 - **ZXing & CameraX** (Apache 2.0)

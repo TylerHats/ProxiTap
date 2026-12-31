@@ -100,8 +100,15 @@ class CallService : Service(), SharedPreferences.OnSharedPreferenceChangeListene
     @Volatile
     private var initDeferred = CompletableDeferred<Unit>()
     private var callStartTime = 0L
-    private var currentDynamicBitrate = 64000
+    private var currentDynamicBitrate = 128000
     private var statsPollerJob: Job? = null
+    private val probeInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
+    @Volatile
+    private var lastProbeSummary: String? = null
+    private val adaptiveRedController = AdaptiveRedController()
+    private val groupSeqCounter = java.util.concurrent.atomic.AtomicInteger(0)
+    @Volatile
+    private var activeHostSignalingCallback: WebRtcClient.SignalingCallback? = null
 
     fun allocateStartEpoch(): Long = nextStartEpoch.getAndIncrement()
 
@@ -119,6 +126,12 @@ class CallService : Service(), SharedPreferences.OnSharedPreferenceChangeListene
     // UI State Observables
     private val _isSpeaking = MutableStateFlow(false)
     val isSpeaking: StateFlow<Boolean> = _isSpeaking
+
+    private val _speakingPeers = MutableStateFlow<Set<String>>(emptySet())
+    val speakingPeers: StateFlow<Set<String>> = _speakingPeers
+
+    private val peerLastActiveMs = ConcurrentHashMap<String, Long>()
+    private val speakerTagToPeerId = ConcurrentHashMap<Int, String>()
 
     private val _distanceMeters = MutableStateFlow<Float?>(null)
     val distanceMeters: StateFlow<Float?> = _distanceMeters
@@ -247,7 +260,8 @@ class CallService : Service(), SharedPreferences.OnSharedPreferenceChangeListene
             isNoiseSuppressionEnabled = prefs.getBoolean("ns_enabled", true)
             isAcousticEchoCancellationEnabled = prefs.getBoolean("aec_enabled", true)
             opusDtxEnabled = prefs.getBoolean("opus_dtx", true)
-            opusBitrateBps = prefs.getInt("opus_bitrate", 64000).coerceAtLeast(8000)
+            opusBitrateBps = prefs.getInt("opus_bitrate", 128000).coerceIn(8000, 128000)
+            opusPtimeMs = if (prefs.getBoolean("opus_low_latency_10ms", false)) 10 else 20
         }
     }
 
@@ -311,7 +325,21 @@ class CallService : Service(), SharedPreferences.OnSharedPreferenceChangeListene
             remotePort = 8085,
             authToken = signalingServer?.udpAuthToken ?: 0
         ) { audioData, lostBefore ->
-            mediaStreamer?.playAudioData(audioData, lostBefore)
+            if (isGroupVoice) {
+                playTaggedGroupAudio(audioData)
+            } else {
+                mediaStreamer?.playAudioData(audioData, lostBefore)
+            }
+        }.apply {
+            onAudioFrameWithSender = { audioData, _, srcAddr ->
+                if (isGroupVoice && isHostSignaling) {
+                    sendAudio(audioData, excludePeerAddress = srcAddr)
+                    val wsCount = signalingServer?.peerIpAddresses?.size ?: 0
+                    if (wsCount > peerCount()) {
+                        outgoingAudioChannel.trySend(audioData)
+                    }
+                }
+            }
         }
         created.setRequireLinkLocal(activeNetworkMode == "nan")
         created.start()
@@ -341,12 +369,7 @@ class CallService : Service(), SharedPreferences.OnSharedPreferenceChangeListene
             if (wifiLock == null) {
                 val wifiManager = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
                 wifiLock = wifiManager.createWifiLock(
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                        WifiManager.WIFI_MODE_FULL_LOW_LATENCY
-                    } else {
-                        @Suppress("DEPRECATION")
-                        WifiManager.WIFI_MODE_FULL_HIGH_PERF
-                    },
+                    WifiManager.WIFI_MODE_FULL_LOW_LATENCY,
                     "ProxiTap::CallServiceWifiLock"
                 )
             }
@@ -440,21 +463,68 @@ class CallService : Service(), SharedPreferences.OnSharedPreferenceChangeListene
         private const val NOTIFICATION_CHANNEL_ID = "proxitap_call_channel_v2"
     }
 
-    private fun tagGroupAudio(rawPcm: ByteArray): ByteArray {
-        val tag = myPeerId.hashCode()
-        val tagged = ByteArray(rawPcm.size + 4)
-        tagged[0] = 'P'.code.toByte()
-        tagged[1] = 'T'.code.toByte()
-        tagged[2] = ((tag ushr 8) and 0xFF).toByte()
-        tagged[3] = (tag and 0xFF).toByte()
-        System.arraycopy(rawPcm, 0, tagged, 4, rawPcm.size)
-        return tagged
+    private fun encodeAndTagGroupOpus(opusBytes: ByteArray, rms: Float): ByteArray {
+        val tag = myPeerId.hashCode() and 0xFFFF
+        val seq = groupSeqCounter.getAndIncrement() and 0xFFFF
+        val level = AudioPacketCodec.quantizeRms(rms)
+        return AudioPacketCodec.encodeGroupPacket(tag, seq, level, opusBytes)
+    }
+
+    private fun sendGroupAudioPacket(packet: ByteArray) {
+        val udp = directUdpStreamer
+        if (udp != null && udp.hasActivePeer()) {
+            udp.sendAudio(packet)
+            if (isHostSignaling) {
+                // Also mirror to any guests that haven't pinned UDP yet
+                val udpCount = udp.peerCount()
+                val wsCount = signalingServer?.peerIpAddresses?.size ?: 0
+                if (wsCount > udpCount) {
+                    outgoingAudioChannel.trySend(packet)
+                }
+            }
+        } else if (isHostSignaling) {
+            outgoingAudioChannel.trySend(packet)
+        } else {
+            signalingClient?.sendAudioData(packet)
+        }
+    }
+
+    private fun markSpeakerActive(speakerTag: Int, rmsLevel: Int) {
+        if (rmsLevel <= 0) return
+        val peerId = speakerTagToPeerId[speakerTag] ?: return
+        peerLastActiveMs[peerId] = System.currentTimeMillis()
+    }
+
+    private fun refreshSpeakingPeers() {
+        val now = System.currentTimeMillis()
+        val active = HashSet<String>()
+        val iter = peerLastActiveMs.entries.iterator()
+        while (iter.hasNext()) {
+            val e = iter.next()
+            if (now - e.value <= 450L) {
+                active.add(e.key)
+            } else {
+                iter.remove()
+            }
+        }
+        if (_speakingPeers.value != active) {
+            _speakingPeers.value = active
+        }
+        if (isGroupVoice) {
+            _isSpeaking.value = active.any { it != myPeerId && !(isHostSignaling && it == "HOST") }
+        }
     }
 
     private fun playTaggedGroupAudio(data: ByteArray) {
-        if (data.size > 4 && data[0] == 'P'.code.toByte() && data[1] == 'T'.code.toByte()) {
+        if (AudioPacketCodec.isGroupOpusPacket(data)) {
+            val pkt = AudioPacketCodec.decodeGroupPacket(data) ?: return
+            markSpeakerActive(pkt.speakerTag, pkt.rmsLevel)
+            mediaStreamer?.playEncodedGroupAudio("spk_${pkt.speakerTag}", pkt.seqNum, pkt.opusPayload)
+        } else if (data.size > 4 && data[0] == 'P'.code.toByte() && data[1] == 'T'.code.toByte()) {
             val speakerTag = ((data[2].toInt() and 0xFF) shl 8) or (data[3].toInt() and 0xFF)
             val pcm = data.copyOfRange(4, data.size)
+            val rms = AudioPacketCodec.computePcm16Rms(pcm)
+            markSpeakerActive(speakerTag, AudioPacketCodec.quantizeRms(rms))
             mediaStreamer?.playPeerAudioData("spk_$speakerTag", pcm)
         } else {
             mediaStreamer?.playPeerAudioData("default", data)
@@ -503,7 +573,9 @@ class CallService : Service(), SharedPreferences.OnSharedPreferenceChangeListene
                 acquireCallLocks()
 
                 val prefs = getSharedPreferences("ProxiTapSettings", Context.MODE_PRIVATE)
-                currentDynamicBitrate = prefs.getInt("opus_bitrate", 64000).coerceAtLeast(8000)
+                currentDynamicBitrate = prefs.getInt("opus_bitrate", 128000).coerceIn(8000, 128000)
+                adaptiveRedController.reset()
+                lastProbeSummary = null
                 val useBluetoothMic = prefs.getBoolean("bluetooth_mic", true)
 
                 val isVoiceMode = !mediaLobby || groupVoice
@@ -581,8 +653,10 @@ class CallService : Service(), SharedPreferences.OnSharedPreferenceChangeListene
                         return@launch
                     }
                     val isMono = groupVoice
-                    val rate = prefs.getInt("group_sample_rate", 16000)
-                    val sampleRate = if (groupVoice) rate else 48000
+                    val sampleRate = 48000
+                    streamer.mediaFrameMs = prefs.getInt("media_frame_ms", 10).let { if (it == 5) 5 else 10 }
+                    streamer.mediaBitrateBps = prefs.getInt("media_opus_bitrate", 160000).coerceIn(64000, 320000)
+                    streamer.mediaRedEnabled = adaptiveRedController.isRedEnabled
 
                     val needsLocalPlayback = groupVoice || bidirectional || !requiresProjection
                     if (needsLocalPlayback) {
@@ -626,14 +700,22 @@ class CallService : Service(), SharedPreferences.OnSharedPreferenceChangeListene
                             }
                         }
                     } else if (groupVoice) {
-                        streamer.startMicrophoneCapture(sampleRate = sampleRate) { audioData ->
-                            if (!_isMuted.value) {
-                                val tagged = tagGroupAudio(audioData)
-                                if (isHostSignaling) {
-                                    outgoingAudioChannel.trySend(tagged)
-                                } else {
-                                    signalingClient?.sendAudioData(tagged)
+                        val groupBitrate = prefs.getInt("group_opus_bitrate", 32000).coerceIn(12000, 96000)
+                        var lastLocalRms = 0f
+                        streamer.startMicrophoneCapture(
+                            sampleRate = sampleRate,
+                            enableOpus = true,
+                            opusBitrateBps = groupBitrate,
+                            onLocalRms = { rms, active ->
+                                lastLocalRms = rms
+                                if (active && !_isMuted.value) {
+                                    peerLastActiveMs[myPeerId] = System.currentTimeMillis()
                                 }
+                            }
+                        ) { audioData ->
+                            if (!_isMuted.value) {
+                                val pkt = encodeAndTagGroupOpus(audioData, lastLocalRms)
+                                sendGroupAudioPacket(pkt)
                             }
                         }
                     }
@@ -661,6 +743,14 @@ class CallService : Service(), SharedPreferences.OnSharedPreferenceChangeListene
                 }
                 if (!completed) return@launch
                 startStatsPoller()
+                if (isGroupVoice) {
+                    activeScope.launch {
+                        while (isActive) {
+                            refreshSpeakingPeers()
+                            delay(250L)
+                        }
+                    }
+                }
                 targetInitDeferred.complete(Unit)
             } finally {
                 synchronized(endCallLock) {
@@ -701,13 +791,39 @@ class CallService : Service(), SharedPreferences.OnSharedPreferenceChangeListene
                 }
                 stats["Audio Path"] = when {
                     isMediaLobby && !isGroupVoice -> "Direct UDP :8085"
+                    isGroupVoice && directUdpStreamer?.hasActivePeer() == true -> "Direct UDP :8085 (WS Fallback)"
                     !isMediaLobby && webRtcUdpRelay?.isUdpPathActive == true -> "Direct UDP :8086"
                     !isMediaLobby -> "WebRTC (Signaling Relay)"
                     else -> "WebSocket Group Mixer"
                 }
-                if (isMediaLobby && !isGroupVoice && isHostSignaling && peerMediaLosses.isNotEmpty()) {
+                stats["Audio Output"] = mediaStreamer?.activePlaybackBackend ?: if (!isMediaLobby) "WebRTC AudioDeviceModule" else "Inactive"
+                val statsPrefs = getSharedPreferences("ProxiTapSettings", Context.MODE_PRIVATE)
+                if (isMediaLobby && !isGroupVoice) {
+                    val mediaBps = statsPrefs.getInt("media_opus_bitrate", 160000)
+                    val frameMs = mediaStreamer?.mediaFrameMs ?: statsPrefs.getInt("media_frame_ms", 10)
+                    stats["Audio Codec"] = "Opus CELT ${mediaBps / 1000} kbps (${frameMs}ms)"
+                    stats["Media RED"] = if (adaptiveRedController.isRedEnabled) "Active (1-frame)" else "Standby"
+                } else if (isGroupVoice) {
+                    val grpBps = statsPrefs.getInt("group_opus_bitrate", 32000)
+                    stats["Audio Codec"] = "Opus VoIP ${grpBps / 1000} kbps (48kHz, FEC)"
+                } else {
+                    val ptime = if (::webRtcClient.isInitialized) webRtcClient.opusPtimeMs else 20
+                    stats["Audio Codec"] = "Opus ${currentDynamicBitrate / 1000} kbps (${ptime}ms, FEC)"
+                    lastProbeSummary?.let { stats["DTX Recovery Probe"] = it }
+                }
+                if (isMediaLobby && isHostSignaling && peerMediaLosses.isNotEmpty()) {
                     val avgLoss = peerMediaLosses.values.average().toFloat()
                     stats["Link Loss"] = String.format(Locale.US, "%.1f%%", avgLoss)
+                    if (!isGroupVoice) {
+                        val redActive = adaptiveRedController.update(avgLoss)
+                        mediaStreamer?.mediaRedEnabled = redActive
+                    } else {
+                        mediaStreamer?.updateGroupExpectedLoss(avgLoss.toInt().coerceIn(0, 30))
+                    }
+                } else if (isMediaLobby && !isGroupVoice && !isHostSignaling) {
+                    val localLoss = directUdpStreamer?.lossTracker?.getLossRate() ?: 0f
+                    val redActive = adaptiveRedController.update(localLoss)
+                    mediaStreamer?.mediaRedEnabled = redActive
                 }
 
                 _connectionStats.value = stats
@@ -725,7 +841,7 @@ class CallService : Service(), SharedPreferences.OnSharedPreferenceChangeListene
                         }
                     } else {
                         signalingClient?.sendMessage(pingMsg)
-                        if (isMediaLobby && !isGroupVoice) {
+                        if (isMediaLobby) {
                             val rxLoss = directUdpStreamer?.lossTracker?.getLossRate() ?: 0f
                             val mediaStatsMsg = JSONObject().apply {
                                 put("type", "MEDIA_STATS")
@@ -751,19 +867,22 @@ class CallService : Service(), SharedPreferences.OnSharedPreferenceChangeListene
                                     remoteRxLoss != null -> maxOf(localRxLoss, remoteRxLoss)
                                     else -> localRxLoss
                                 }
+                                val mediaBps = statsPrefs.getInt("media_opus_bitrate", 160000)
+                                val effectiveBps = if (adaptiveRedController.isRedEnabled) mediaBps * 2 else mediaBps
                                 newQualities[p.id] = PeerQuality(
                                     peerId = p.id,
                                     deviceName = p.name,
                                     pingMs = ping,
                                     packetLossRate = lossRate,
                                     isHost = p.isHost,
-                                    bitrateBps = 1_536_000
+                                    bitrateBps = effectiveBps
                                 )
                             } else if (!isMediaLobby) {
                                 webRtcClient.getPeerConnectionQuality(p.id) { rtt, loss, hasTraffic ->
                                     val rttVal = rtt?.toLong() ?: ping
                                     val servicePrefs = getSharedPreferences("ProxiTapSettings", Context.MODE_PRIVATE)
-                                    val currentBitrate = if (isHostSignaling && servicePrefs.getBoolean("dynamic_bitrate_enabled", true)) {
+                                    val dynamicEnabled = servicePrefs.getBoolean("dynamic_bitrate_enabled", true)
+                                    val currentBitrate = if (isHostSignaling && dynamicEnabled) {
                                         currentDynamicBitrate
                                     } else {
                                         webRtcClient.opusBitrateBps
@@ -784,8 +903,9 @@ class CallService : Service(), SharedPreferences.OnSharedPreferenceChangeListene
                                         }
                                     }
 
-                                    if (isHostSignaling && !isGroupVoice && !isMediaLobby) {
-                                        if (servicePrefs.getBoolean("dynamic_bitrate_enabled", true) && hasTraffic) {
+                                    if (isHostSignaling && !isGroupVoice && !isMediaLobby && dynamicEnabled) {
+                                        val maxBitrate = servicePrefs.getInt("opus_bitrate", 128000).coerceIn(8000, 128000)
+                                        if (hasTraffic) {
                                             val alpha = 0.35f
                                             val prevPing = smoothedPings[p.id]
                                             val nextPing = if (rttVal != null) {
@@ -799,19 +919,50 @@ class CallService : Service(), SharedPreferences.OnSharedPreferenceChangeListene
                                             } else prevLoss
                                             if (nextLoss != null) smoothedLosses[p.id] = nextLoss
 
-                                            val maxBitrate = servicePrefs.getInt("opus_bitrate", 64000).coerceAtLeast(8000)
                                             adjustDynamicBitrate(nextPing?.toLong(), nextLoss, maxBitrate)
+                                        } else if (currentDynamicBitrate < maxBitrate &&
+                                            (ping == null || ping <= 45L) &&
+                                            webRtcUdpRelay?.isUdpPathActive == true &&
+                                            probeInFlight.compareAndSet(false, true)
+                                        ) {
+                                            // Active DTX Recovery Probe: send full-size silent UDP packets to confirm link capacity
+                                            val peerId = p.id
+                                            callScope.launch {
+                                                try {
+                                                    val res = webRtcUdpRelay?.runRecoveryProbe(packetCount = 5, payloadBytes = 320)
+                                                    if (res != null && res.avgRttMs != null) {
+                                                        lastProbeSummary = String.format(
+                                                            Locale.US,
+                                                            "%d/%d ok (%.0fms, %.0f%% loss)",
+                                                            res.received,
+                                                            res.sent,
+                                                            res.avgRttMs,
+                                                            res.lossPct
+                                                        )
+                                                        smoothedPings[peerId] = res.avgRttMs
+                                                        smoothedLosses[peerId] = res.lossPct
+                                                        adjustDynamicBitrate(res.avgRttMs.toLong(), res.lossPct, maxBitrate)
+                                                    }
+                                                } finally {
+                                                    probeInFlight.set(false)
+                                                }
+                                            }
                                         }
                                     }
                                 }
                             } else {
-                                val appPrefs = getSharedPreferences("ProxiTapSettings", Context.MODE_PRIVATE)
-                                val streamBitrate = appPrefs.getInt("group_sample_rate", 16000) * 16
+                                val streamBitrate = statsPrefs.getInt("group_opus_bitrate", 32000)
+                                val localRxLoss = directUdpStreamer?.lossTracker?.getLossRate() ?: 0f
+                                val remoteRxLoss = if (isHostSignaling) peerMediaLosses[p.id] else null
+                                val grpLoss = when {
+                                    isHostSignaling -> remoteRxLoss ?: 0f
+                                    else -> localRxLoss
+                                }
                                 newQualities[p.id] = PeerQuality(
                                     peerId = p.id,
                                     deviceName = p.name,
                                     pingMs = ping,
-                                    packetLossRate = 0f,
+                                    packetLossRate = grpLoss,
                                     isHost = p.isHost,
                                     bitrateBps = streamBitrate
                                 )
@@ -892,48 +1043,35 @@ class CallService : Service(), SharedPreferences.OnSharedPreferenceChangeListene
 
         if (isCancelledStart) {
             Log.d("CallService", "Ignoring cancelled ghost start (epoch=$intentEpoch < $minAcceptedStartEpoch)")
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                startForeground(1, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
-            } else {
-                startForeground(1, notif)
-            }
+            startForeground(1, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
             return START_NOT_STICKY
         }
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val fgsType = when {
-                isMedia && requiresProjection && isBidi ->
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION or
-                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK or
-                        ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
-                isMedia && requiresProjection ->
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION or
-                        ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
-                isMedia && !isGrp ->
+        val fgsType = when {
+            isMedia && requiresProjection && isBidi ->
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION or
                     ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK or
-                        ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
-                else ->
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE or
-                        ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
-            }
-            startForeground(1, notif, fgsType)
-        } else {
-            startForeground(1, notif)
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+            isMedia && requiresProjection ->
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION or
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+            isMedia && !isGrp ->
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK or
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+            else ->
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE or
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
         }
+        startForeground(1, notif, fgsType)
 
         val shouldInit = synchronized(endCallLock) {
             intent != null && intent.hasExtra("isMediaLobby") && !isCallInitialized && !isInitializingCall
         }
         if (shouldInit && intent != null) {
             val mResult = intent.getIntExtra("media_projection_result", 0)
-            val mData = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                intent.getParcelableExtra("media_projection_data", Intent::class.java)
-            } else {
-                @Suppress("DEPRECATION")
-                intent.getParcelableExtra("media_projection_data")
-            }
+            val mData = intent.getParcelableExtra("media_projection_data", Intent::class.java)
             initializeCall(
                 mediaLobby = isMedia,
                 bidirectional = isBidi,
@@ -1015,13 +1153,41 @@ class CallService : Service(), SharedPreferences.OnSharedPreferenceChangeListene
                 if (isHostSignaling) broadcastSettings()
             }
             "opus_bitrate" -> {
-                val bitrate = sharedPreferences.getInt(key, 64000).coerceAtLeast(8000)
+                val bitrate = sharedPreferences.getInt(key, 128000).coerceIn(8000, 128000)
+                currentDynamicBitrate = currentDynamicBitrate.coerceAtMost(bitrate)
                 if (::webRtcClient.isInitialized) {
                     webRtcClient.opusBitrateBps = bitrate
                     if (isCallInitialized && !isMediaLobby) {
                         webRtcClient.applyAudioSettingsToActiveConnections()
                     }
                 }
+                if (isHostSignaling) broadcastSettings()
+            }
+            "opus_low_latency_10ms" -> {
+                val lowLat = sharedPreferences.getBoolean(key, false)
+                if (::webRtcClient.isInitialized) {
+                    webRtcClient.opusPtimeMs = if (lowLat) 10 else 20
+                    if (isHostSignaling && isCallInitialized && !isMediaLobby) {
+                        broadcastSettings()
+                        activeHostSignalingCallback?.let { cb ->
+                            webRtcClient.renegotiateAllPeers(cb)
+                        }
+                    }
+                }
+            }
+            "media_frame_ms" -> {
+                val frameMs = sharedPreferences.getInt(key, 10).let { if (it == 5) 5 else 10 }
+                mediaStreamer?.mediaFrameMs = frameMs
+                if (isHostSignaling) broadcastSettings()
+            }
+            "media_opus_bitrate" -> {
+                val bps = sharedPreferences.getInt(key, 160000).coerceIn(64000, 320000)
+                mediaStreamer?.updateMediaBitrate(bps)
+                if (isHostSignaling) broadcastSettings()
+            }
+            "group_opus_bitrate" -> {
+                val bps = sharedPreferences.getInt(key, 32000).coerceIn(12000, 96000)
+                mediaStreamer?.updateGroupOpusBitrate(bps)
                 if (isHostSignaling) broadcastSettings()
             }
             "dtx_threshold" -> {
@@ -1060,22 +1226,30 @@ class CallService : Service(), SharedPreferences.OnSharedPreferenceChangeListene
             mediaStreamerMutex.withLock {
                 if (!isCallInitialized || !isGroupVoice) return@withLock
                 val prefs = getSharedPreferences("ProxiTapSettings", Context.MODE_PRIVATE)
-                val rate = customRate ?: prefs.getInt("group_sample_rate", 16000)
-                Log.d("CallService", "Restarting MediaStreamer for Group Voice at sample rate: $rate")
+                val groupBitrate = prefs.getInt("group_opus_bitrate", 32000).coerceIn(12000, 96000)
+                val sampleRate = 48000
+                Log.d("CallService", "Restarting MediaStreamer for Group Voice (Opus 48kHz @ ${groupBitrate / 1000} kbps)")
                 try { mediaStreamer?.stopAndAwait(800L) } catch (_: Exception) {}
 
                 val newStreamer = MediaStreamer(this@CallService)
                 mediaStreamer = newStreamer
                 try {
-                    newStreamer.startPlayback(isMono = true, sampleRate = rate, enableMixer = true)
-                    newStreamer.startMicrophoneCapture(sampleRate = rate) { audioData ->
-                        if (!_isMuted.value) {
-                            val tagged = tagGroupAudio(audioData)
-                            if (isHostSignaling) {
-                                outgoingAudioChannel.trySend(tagged)
-                            } else {
-                                signalingClient?.sendAudioData(tagged)
+                    newStreamer.startPlayback(isMono = true, sampleRate = sampleRate, enableMixer = true)
+                    var lastLocalRms = 0f
+                    newStreamer.startMicrophoneCapture(
+                        sampleRate = sampleRate,
+                        enableOpus = true,
+                        opusBitrateBps = groupBitrate,
+                        onLocalRms = { rms, active ->
+                            lastLocalRms = rms
+                            if (active && !_isMuted.value) {
+                                peerLastActiveMs[myPeerId] = System.currentTimeMillis()
                             }
+                        }
+                    ) { audioData ->
+                        if (!_isMuted.value) {
+                            val pkt = encodeAndTagGroupOpus(audioData, lastLocalRms)
+                            sendGroupAudioPacket(pkt)
                         }
                     }
                 } catch (e: Exception) {
@@ -1096,13 +1270,17 @@ class CallService : Service(), SharedPreferences.OnSharedPreferenceChangeListene
         val finalBitrate = if (!isGroupVoice && !isMediaLobby && dynamicEnabled) {
             currentDynamicBitrate
         } else {
-            prefs.getInt("opus_bitrate", 64000).coerceAtLeast(8000)
+            prefs.getInt("opus_bitrate", 128000).coerceIn(8000, 128000)
         }
 
         val settingsMsg = JSONObject().apply {
             put("type", "SETTINGS")
             put("opusBitrate", finalBitrate)
             put("opusDtx", prefs.getBoolean("opus_dtx", true))
+            put("opusPtimeMs", if (prefs.getBoolean("opus_low_latency_10ms", false)) 10 else 20)
+            put("mediaFrameMs", prefs.getInt("media_frame_ms", 10).let { if (it == 5) 5 else 10 })
+            put("mediaOpusBitrate", prefs.getInt("media_opus_bitrate", 160000).coerceIn(64000, 320000))
+            put("groupOpusBitrate", prefs.getInt("group_opus_bitrate", 32000).coerceIn(12000, 96000))
             put("dtxThreshold", prefs.getFloat("dtx_threshold", 50f).toDouble())
             put("nsEnabled", prefs.getBoolean("ns_enabled", true))
             put("aecEnabled", prefs.getBoolean("aec_enabled", true))
@@ -1112,10 +1290,10 @@ class CallService : Service(), SharedPreferences.OnSharedPreferenceChangeListene
     }
 
     private fun adjustDynamicBitrate(ping: Long?, loss: Float?, targetMaxBitrate: Int) {
-        val steps = listOf(8000, 16000, 24000, 32000, 48000, 64000, 128000, 256000)
+        val steps = listOf(8000, 16000, 24000, 32000, 48000, 64000, 96000, 128000)
         var currentIndex = steps.indexOf(currentDynamicBitrate)
         if (currentIndex == -1) {
-            currentIndex = steps.indexOfFirst { it >= 64000 }.coerceAtLeast(0)
+            currentIndex = steps.indexOfFirst { it >= currentDynamicBitrate }.takeIf { it >= 0 } ?: (steps.size - 1)
         }
         val targetIndex = steps.indexOfLast { it <= targetMaxBitrate }.coerceAtLeast(0)
 
@@ -1172,12 +1350,15 @@ class CallService : Service(), SharedPreferences.OnSharedPreferenceChangeListene
         }
         val previousIds = _rawParticipants.value.map { it.id }.toSet()
         val validIds = list.map { it.id }.toSet()
+        speakerTagToPeerId.clear()
+        list.forEach { p -> speakerTagToPeerId[p.id.hashCode() and 0xFFFF] = p.id }
         _rawParticipants.value = list
 
         if (isGroupVoice) {
             for (removedId in previousIds) {
                 if (removedId !in validIds && removedId != "HOST" && removedId != myPeerId) {
                     mediaStreamer?.removePeerAudio("spk_${removedId.hashCode() and 0xFFFF}")
+                    peerLastActiveMs.remove(removedId)
                 }
             }
         }
@@ -1230,26 +1411,26 @@ class CallService : Service(), SharedPreferences.OnSharedPreferenceChangeListene
             }
             signalingServer = srv
 
-            if (isMediaLobby && !isGroupVoice) {
+            if (isMediaLobby) {
                 ensureDirectUdpStreamer().updateAuthToken(srv.udpAuthToken)
-            } else if (!isMediaLobby) {
+            } else {
                 ensureUdpProxy()
                 ensureWebRtcUdpRelay().updateAuthToken(srv.udpAuthToken)
             }
 
             val netMgr = getNetworkManager(mode)
             netMgr.onHostPeerNetworkAvailable = { peerIp, _, peerAddr ->
-                if (isMediaLobby && !isGroupVoice) {
+                if (isMediaLobby) {
                     directUdpStreamer?.addOrUpdatePeer(peerIp, peerAddr)
-                } else if (!isMediaLobby) {
+                } else {
                     webRtcUdpRelay?.updatePeerAddress(peerAddr)
                 }
             }
             netMgr.onHostPeerLost = { lostIp ->
                 if (lostIp != null) {
-                    if (isMediaLobby && !isGroupVoice) {
+                    if (isMediaLobby) {
                         directUdpStreamer?.removePeer(lostIp)
-                    } else if (!isMediaLobby) {
+                    } else {
                         webRtcUdpRelay?.removePeer(lostIp)
                     }
                 }
@@ -1258,9 +1439,9 @@ class CallService : Service(), SharedPreferences.OnSharedPreferenceChangeListene
             if (mode == "nan") {
                 nanImpl.hostPeerInetAddresses.values.forEach { addr ->
                     val cleanIp = addr.hostAddress?.split('%')?.first() ?: return@forEach
-                    if (isMediaLobby && !isGroupVoice) {
+                    if (isMediaLobby) {
                         directUdpStreamer?.addOrUpdatePeer(cleanIp, addr)
-                    } else if (!isMediaLobby) {
+                    } else {
                         webRtcUdpRelay?.updatePeerAddress(addr)
                     }
                 }
@@ -1308,10 +1489,11 @@ class CallService : Service(), SharedPreferences.OnSharedPreferenceChangeListene
                     }
                 }
             }
+            activeHostSignalingCallback = hostSignalingCallback
 
             fun setupPeerSession(senderId: String) {
                 val peerIp = signalingServer?.peerIpAddresses?.get(senderId)
-                if (isMediaLobby && !isGroupVoice) {
+                if (isMediaLobby) {
                     val streamer = ensureDirectUdpStreamer()
                     val scopedAddr = nanImpl.hostPeerInetAddresses.values.firstOrNull {
                         it.hostAddress?.split('%')?.first() == peerIp
@@ -1321,7 +1503,8 @@ class CallService : Service(), SharedPreferences.OnSharedPreferenceChangeListene
                     } else if (peerIp != null) {
                         streamer.addOrUpdatePeerIp(peerIp, peerIp)
                     }
-                } else if (!isMediaLobby) {
+                    broadcastSettings()
+                } else {
                     val relay = ensureWebRtcUdpRelay()
                     val scopedAddr = nanImpl.hostPeerInetAddresses.values.firstOrNull {
                         it.hostAddress?.split('%')?.first() == peerIp
@@ -1336,15 +1519,6 @@ class CallService : Service(), SharedPreferences.OnSharedPreferenceChangeListene
                     webRtcClient.createPeerConnection(senderId, isHost = true, hostSignalingCallback)
                     webRtcClient.createOffer(senderId, hostSignalingCallback)
 
-                    val settingsMsg = JSONObject().apply {
-                        put("type", "SETTINGS")
-                        put("opusBitrate", prefs.getInt("opus_bitrate", 64000).coerceAtLeast(8000))
-                        put("opusDtx", prefs.getBoolean("opus_dtx", true))
-                        put("nsEnabled", prefs.getBoolean("ns_enabled", true))
-                        put("aecEnabled", prefs.getBoolean("aec_enabled", true))
-                    }
-                    callScope.launch { signalingServer?.sendMessageToPeer(senderId, settingsMsg) }
-                } else if (isGroupVoice) {
                     broadcastSettings()
                 }
             }
@@ -1493,12 +1667,12 @@ class CallService : Service(), SharedPreferences.OnSharedPreferenceChangeListene
             val activeNet = netMgr.getActiveNetwork()
             val peerAddr = netMgr.getPeerInetAddress()
 
-            if (isMediaLobby && !isGroupVoice) {
+            if (isMediaLobby) {
                 val streamer = ensureDirectUdpStreamer()
                 if (peerAddr != null) streamer.addOrUpdatePeer("HOST", peerAddr)
                 else streamer.addOrUpdatePeerIp("HOST", hostIp)
                 streamer.bindToNetwork(activeNet)
-            } else if (!isMediaLobby) {
+            } else {
                 ensureUdpProxy()
                 val relay = ensureWebRtcUdpRelay()
                 if (peerAddr != null) relay.updatePeerAddress(peerAddr)
@@ -1701,8 +1875,12 @@ class CallService : Service(), SharedPreferences.OnSharedPreferenceChangeListene
                                         handleParticipantsUpdate(json)
                                     }
                                     "SETTINGS" -> {
-                                        val bitrate = json.optInt("opusBitrate", 64000).coerceIn(8000, 256000)
+                                        val bitrate = json.optInt("opusBitrate", 128000).coerceIn(8000, 128000)
                                         val dtx = json.optBoolean("opusDtx", true)
+                                        val ptimeMs = json.optInt("opusPtimeMs", 20).let { if (it == 10) 10 else 20 }
+                                        val mediaFrameMs = json.optInt("mediaFrameMs", 10).let { if (it == 5) 5 else 10 }
+                                        val mediaOpusBitrate = json.optInt("mediaOpusBitrate", 160000).coerceIn(64000, 320000)
+                                        val groupOpusBitrate = json.optInt("groupOpusBitrate", 32000).coerceIn(12000, 96000)
                                         val dtxThresh = json.optDouble("dtxThreshold", 50.0).toFloat().coerceIn(10f, 250f)
                                         val ns = json.optBoolean("nsEnabled", true)
                                         val aec = json.optBoolean("aecEnabled", true)
@@ -1710,17 +1888,19 @@ class CallService : Service(), SharedPreferences.OnSharedPreferenceChangeListene
                                         val groupSampleRate = if (rawSampleRate in setOf(8000, 16000, 32000, 44100)) rawSampleRate else 16000
 
                                         val localPrefs = getSharedPreferences("ProxiTapSettings", Context.MODE_PRIVATE)
-                                        val oldSampleRate = localPrefs.getInt("group_sample_rate", 16000)
                                         val oldNs = localPrefs.getBoolean("ns_enabled", true)
                                         val oldAec = localPrefs.getBoolean("aec_enabled", true)
 
-                                        val sampleRateChanged = oldSampleRate != groupSampleRate
                                         val nsChanged = oldNs != ns
                                         val aecChanged = oldAec != aec
 
                                         localPrefs.unregisterOnSharedPreferenceChangeListener(this@CallService)
                                         localPrefs.edit()
                                             .putBoolean("opus_dtx", dtx)
+                                            .putBoolean("opus_low_latency_10ms", ptimeMs == 10)
+                                            .putInt("media_frame_ms", mediaFrameMs)
+                                            .putInt("media_opus_bitrate", mediaOpusBitrate)
+                                            .putInt("group_opus_bitrate", groupOpusBitrate)
                                             .putFloat("dtx_threshold", dtxThresh)
                                             .putBoolean("ns_enabled", ns)
                                             .putBoolean("aec_enabled", aec)
@@ -1731,6 +1911,7 @@ class CallService : Service(), SharedPreferences.OnSharedPreferenceChangeListene
                                         if (!isMediaLobby) {
                                             webRtcClient.opusBitrateBps = bitrate
                                             webRtcClient.opusDtxEnabled = dtx
+                                            webRtcClient.opusPtimeMs = ptimeMs
                                             webRtcClient.isNoiseSuppressionEnabled = ns
                                             webRtcClient.isAcousticEchoCancellationEnabled = aec
                                             webRtcClient.applyAudioSettingsToActiveConnections()
@@ -1739,9 +1920,13 @@ class CallService : Service(), SharedPreferences.OnSharedPreferenceChangeListene
                                             }
                                         } else if (isGroupVoice) {
                                             mediaStreamer?.updateDtxSettings(dtx, dtxThresh)
-                                            if (sampleRateChanged || nsChanged || aecChanged) {
-                                                restartMediaStreamerForGroupVoice(groupSampleRate)
+                                            mediaStreamer?.updateGroupOpusBitrate(groupOpusBitrate)
+                                            if (nsChanged || aecChanged) {
+                                                restartMediaStreamerForGroupVoice(48000)
                                             }
+                                        } else {
+                                            mediaStreamer?.mediaFrameMs = mediaFrameMs
+                                            mediaStreamer?.updateMediaBitrate(mediaOpusBitrate)
                                         }
                                     }
                                     "OFFER" -> {
@@ -1825,6 +2010,12 @@ class CallService : Service(), SharedPreferences.OnSharedPreferenceChangeListene
                 isInitializingCall = false
 
                 _isSpeaking.value = false
+                _speakingPeers.value = emptySet()
+                peerLastActiveMs.clear()
+                speakerTagToPeerId.clear()
+                activeHostSignalingCallback = null
+                lastProbeSummary = null
+                adaptiveRedController.reset()
                 _rawParticipants.value = emptyList()
                 _participants.value = emptyList()
                 synchronized(_peerQualities) {
@@ -1950,19 +2141,17 @@ class CallService : Service(), SharedPreferences.OnSharedPreferenceChangeListene
     }
 
     private fun createNotificationChannel() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val channel = NotificationChannel(
-                NOTIFICATION_CHANNEL_ID,
-                "ProxiTap Active Call",
-                NotificationManager.IMPORTANCE_DEFAULT
-            ).apply {
-                description = "Keeps the audio stream active while connected to a ProxiTap lobby"
-                setSound(null, null)
-                enableVibration(false)
-            }
-            val notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            notificationManager.createNotificationChannel(channel)
+        val channel = NotificationChannel(
+            NOTIFICATION_CHANNEL_ID,
+            "ProxiTap Active Call",
+            NotificationManager.IMPORTANCE_DEFAULT
+        ).apply {
+            description = "Keeps the audio stream active while connected to a ProxiTap lobby"
+            setSound(null, null)
+            enableVibration(false)
         }
+        val notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        notificationManager.createNotificationChannel(channel)
     }
 
     private fun createNotification(): Notification {

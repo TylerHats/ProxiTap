@@ -52,7 +52,9 @@ class WebRtcClient(
     @Volatile
     var opusDtxEnabled: Boolean = true
     @Volatile
-    var opusBitrateBps: Int = 64000
+    var opusBitrateBps: Int = 128000
+    @Volatile
+    var opusPtimeMs: Int = 20
 
     @Volatile
     private var audioLevelTimer: Timer? = null
@@ -292,7 +294,7 @@ class WebRtcClient(
                     if (state == null || state == PeerConnection.SignalingState.CLOSED) return
                     val munged = SessionDescription(
                         sdp.type,
-                        mungeSdpForOpus(sdp.description, opusDtxEnabled, opusBitrateBps)
+                        mungeSdpForOpus(sdp.description, opusDtxEnabled, opusBitrateBps, opusPtimeMs)
                     )
                     try {
                         pc.setLocalDescription(object : SdpObserver {
@@ -335,7 +337,7 @@ class WebRtcClient(
                     if (state == null || state == PeerConnection.SignalingState.CLOSED) return
                     val munged = SessionDescription(
                         sdp.type,
-                        mungeSdpForOpus(sdp.description, opusDtxEnabled, opusBitrateBps)
+                        mungeSdpForOpus(sdp.description, opusDtxEnabled, opusBitrateBps, opusPtimeMs)
                     )
                     try {
                         pc.setLocalDescription(object : SdpObserver {
@@ -414,7 +416,7 @@ class WebRtcClient(
                                 }
                                 val munged = SessionDescription(
                                     answerSdp.type,
-                                    mungeSdpForOpus(answerSdp.description, opusDtxEnabled, opusBitrateBps)
+                                    mungeSdpForOpus(answerSdp.description, opusDtxEnabled, opusBitrateBps, opusPtimeMs)
                                 )
                                 try {
                                     pc.setLocalDescription(object : SdpObserver {
@@ -504,7 +506,7 @@ class WebRtcClient(
             if (isDisposed.get()) return
             val timer = Timer("ProxiTap-AudioLevel", true)
             audioLevelTimer = timer
-            timer.scheduleAtFixedRate(object : TimerTask() {
+            timer.schedule(object : TimerTask() {
                 override fun run() {
                     if (isDisposed.get()) {
                         onSpeakingChanged(false)
@@ -613,6 +615,13 @@ class WebRtcClient(
         }
         if (pc != null) {
             Log.d("WebRtcClient", "Peer connection removed for $peerId")
+        }
+    }
+
+    fun renegotiateAllPeers(signalingCallback: SignalingCallback) {
+        if (isDisposed.get()) return
+        peerConnections.keys.forEach { peerId ->
+            createOffer(peerId, signalingCallback)
         }
     }
 
@@ -783,8 +792,14 @@ class WebRtcClient(
          * Safely injects/updates Opus fmtp parameters (`minptime=10`, `useinbandfec=1`, `usedtx`,
          * `maxaveragebitrate`, `stereo=0`, `maxplaybackrate=48000`) for the dynamically detected
          * Opus payload type while preserving clean `\r\n` SDP line endings.
+         * When [opusPtimeMs] == 10, sets `a=ptime:10` for ultra-low-latency 1:1 calls.
          */
-        internal fun mungeSdpForOpus(sdp: String, opusDtxEnabled: Boolean, opusBitrateBps: Int): String {
+        internal fun mungeSdpForOpus(
+            sdp: String,
+            opusDtxEnabled: Boolean,
+            opusBitrateBps: Int,
+            opusPtimeMs: Int = 20
+        ): String {
             if (sdp.isEmpty()) return sdp
             val hadTrailingNewline = sdp.endsWith("\n")
             val rawLines = sdp.split("\r\n", "\n")
@@ -851,6 +866,23 @@ class WebRtcClient(
             if (!foundFmtp && rtpmapIndex >= 0) {
                 val rebuilt = desiredParams.entries.joinToString(";") { (k, v) -> "$k=$v" }
                 lines.add(rtpmapIndex + 1, "$fmtpPrefix$rebuilt")
+            }
+
+            if (opusPtimeMs == 10) {
+                val ptimeIdx = lines.indexOfFirst { it.trim().startsWith("a=ptime:") }
+                if (ptimeIdx >= 0) {
+                    lines[ptimeIdx] = "a=ptime:10"
+                } else {
+                    val mAudioIdx = lines.indexOfFirst { it.trim().startsWith("m=audio ") }
+                    if (mAudioIdx >= 0) {
+                        lines.add(mAudioIdx + 1, "a=ptime:10")
+                    }
+                }
+            } else {
+                val ptimeIdx = lines.indexOfFirst { it.trim().startsWith("a=ptime:") }
+                if (ptimeIdx >= 0) {
+                    lines[ptimeIdx] = "a=ptime:20"
+                }
             }
 
             return if (hadTrailingNewline) {

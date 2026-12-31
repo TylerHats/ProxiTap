@@ -79,13 +79,9 @@ fun ProxiTapApp() {
         buildList {
             add(Manifest.permission.ACCESS_FINE_LOCATION)
             add(Manifest.permission.RECORD_AUDIO)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                add(Manifest.permission.NEARBY_WIFI_DEVICES)
-                add(Manifest.permission.POST_NOTIFICATIONS)
-            }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                add(Manifest.permission.BLUETOOTH_CONNECT)
-            }
+            add(Manifest.permission.NEARBY_WIFI_DEVICES)
+            add(Manifest.permission.POST_NOTIFICATIONS)
+            add(Manifest.permission.BLUETOOTH_CONNECT)
         }
     }
 
@@ -107,7 +103,7 @@ fun ProxiTapApp() {
     }
     var pendingLobbyAction by remember { mutableStateOf<(() -> Unit)?>(null) }
     var captureIntentData by remember { mutableStateOf<Intent?>(null) }
-    var captureIntentResult by remember { mutableStateOf(0) }
+    var captureIntentResult by remember { mutableIntStateOf(0) }
 
     val screenCaptureLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -154,6 +150,7 @@ fun ProxiTapApp() {
     val defaultFalseFlow = remember { MutableStateFlow(false) }
     val defaultTrueFlow = remember { MutableStateFlow(true) }
     val defaultEmptyListFlow = remember { MutableStateFlow<List<String>>(emptyList()) }
+    val defaultEmptySetFlow = remember { MutableStateFlow<Set<String>>(emptySet()) }
     val defaultRawListFlow = remember { MutableStateFlow<List<RawParticipant>>(emptyList()) }
     val defaultQualityMapFlow = remember { MutableStateFlow<Map<String, PeerQuality>>(emptyMap()) }
     val defaultStatsMapFlow = remember { MutableStateFlow<Map<String, String>>(emptyMap()) }
@@ -316,11 +313,7 @@ fun ProxiTapApp() {
                     captureIntentData = null
                     captureIntentResult = 0
 
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                        context.startForegroundService(intent)
-                    } else {
-                        context.startService(intent)
-                    }
+                    context.startForegroundService(intent)
                     svc.setHasJoined(true)
                     val sid = if (modeStr == "nan") svc.nanImpl.currentSessionId else ""
                     svc.startHostSignaling(mode = modeStr, pin = pin, sessionId = sid)
@@ -466,11 +459,7 @@ fun ProxiTapApp() {
                             captureIntentData = null
                             captureIntentResult = 0
 
-                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                                context.startForegroundService(intent)
-                            } else {
-                                context.startService(intent)
-                            }
+                            context.startForegroundService(intent)
                             isJoiningLobby = false
                         } else {
                             captureIntentData = null
@@ -557,6 +546,7 @@ fun ProxiTapApp() {
             }
 
             val isSpeaking by (callService?.isSpeaking ?: defaultFalseFlow).collectAsState()
+            val speakingPeers by (callService?.speakingPeers ?: defaultEmptySetFlow).collectAsState()
             val isMuted by (callService?.isMuted ?: defaultFalseFlow).collectAsState()
             val audioRoute by (callService?.audioRoute ?: defaultRouteFlow).collectAsState()
             val participants by (callService?.participants ?: defaultEmptyListFlow).collectAsState()
@@ -686,6 +676,7 @@ fun ProxiTapApp() {
                         audioRoute = audioRoute,
                         participants = participants,
                         rawParticipants = rawParticipants,
+                        speakingPeers = speakingPeers,
                         peerQualities = peerQualities,
                         stats = stats,
                         onAudioRouteToggle = { callService?.cycleAudioRoute() },

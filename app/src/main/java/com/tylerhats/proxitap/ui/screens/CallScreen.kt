@@ -35,6 +35,7 @@ fun CallScreen(
     audioRoute: AudioRoute = AudioRoute.EARPIECE,
     participants: List<String> = emptyList(),
     rawParticipants: List<RawParticipant> = emptyList(),
+    speakingPeers: Set<String> = emptySet(),
     peerQualities: Map<String, PeerQuality> = emptyMap(),
     stats: Map<String, String> = emptyMap(),
     onAudioRouteToggle: () -> Unit = {},
@@ -188,16 +189,30 @@ fun CallScreen(
                     val rawName = participants[index]
                     val rpItem = rawParticipants.getOrNull(index)
                     val isMe = rawName.contains("(You)") || (rpItem != null && rpItem.id == "HOST" && isHost)
+                    val isItemSpeaking = rpItem != null && rpItem.id in speakingPeers
                     Row(
                         modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text(
-                            text = "• $rawName",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Box(
+                                modifier = Modifier
+                                    .size(8.dp)
+                                    .clip(CircleShape)
+                                    .background(
+                                        if (isItemSpeaking) MaterialTheme.colorScheme.primary
+                                        else Color.Transparent
+                                    )
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = rawName,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = if (isItemSpeaking) MaterialTheme.colorScheme.primary
+                                else MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
                         val isGroupStyle = isGroupVoice || (isMediaLobby && !isBidirectional)
                         if (!isMe && isGroupStyle && rpItem != null) {
                             val quality = peerQualities[rpItem.id]

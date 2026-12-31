@@ -217,7 +217,7 @@ fun WebBrowserScreen(
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                     keyboardActions = KeyboardActions(onSearch = { loadUrlOrSearch(urlInput) }),
-                    colors = TextFieldDefaults.outlinedTextFieldColors(
+                    colors = OutlinedTextFieldDefaults.colors(
                         focusedBorderColor = MaterialTheme.colorScheme.primary,
                         unfocusedBorderColor = MaterialTheme.colorScheme.outline
                     ),
@@ -265,7 +265,6 @@ fun WebBrowserScreen(
                             )
                             settings.javaScriptEnabled = true
                             settings.domStorageEnabled = true
-                            settings.databaseEnabled = true
                             settings.cacheMode = WebSettings.LOAD_DEFAULT
                             settings.mediaPlaybackRequiresUserGesture = false
                             settings.allowFileAccess = false

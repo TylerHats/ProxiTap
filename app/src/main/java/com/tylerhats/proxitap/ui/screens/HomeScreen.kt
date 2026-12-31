@@ -20,7 +20,7 @@ fun HomeScreen(
     var lobbyName by remember { mutableStateOf("") }
     var pin by remember { mutableStateOf("") }
     var useHotspot by remember { mutableStateOf(false) }
-    var callType by remember { mutableStateOf(0) } // 0 = Direct Voice (1-on-1), 1 = Group Voice (3-8 people), 2 = Media Sharing
+    var callType by remember { mutableIntStateOf(0) } // 0 = Direct Voice (1-on-1), 1 = Group Voice (3-8 people), 2 = Media Sharing
     var isBidirectional by remember { mutableStateOf(true) }
 
     Column(
