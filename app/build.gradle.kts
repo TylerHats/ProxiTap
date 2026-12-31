@@ -20,8 +20,8 @@ android {
         applicationId = "dev.hatsthings.proxitap"
         minSdk = 36
         targetSdk = 36
-        versionCode = 7
-        versionName = "3.3.0"
+        versionCode = 8
+        versionName = "3.4.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
