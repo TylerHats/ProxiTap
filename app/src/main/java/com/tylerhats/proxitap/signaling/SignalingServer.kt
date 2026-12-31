@@ -6,7 +6,6 @@ import io.ktor.server.application.*
 import io.ktor.server.cio.CIO
 import io.ktor.server.cio.CIOApplicationEngine
 import io.ktor.server.engine.*
-import io.ktor.server.plugins.origin
 import io.ktor.server.routing.*
 import io.ktor.server.websocket.*
 import io.ktor.websocket.*
@@ -19,15 +18,31 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import org.json.JSONArray
+import org.json.JSONException
 import org.json.JSONObject
+import java.net.InetSocketAddress
+import java.net.NetworkInterface
+import java.net.ServerSocket
 import java.security.SecureRandom
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.time.Duration.Companion.seconds
+import java.util.concurrent.atomic.AtomicLong
 
 class SignalingServer {
+    private val engineLock = Any()
+    private val serverLifecycleGen = AtomicLong(0)
     @Volatile
     private var server: EmbeddedServer<CIOApplicationEngine, CIOApplicationEngine.Configuration>? = null
-    private val serverScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    @Volatile
+    private var serverScope: CoroutineScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    @Volatile
+    private var activePort: Int? = null
+    @Volatile
+    private var activeStartJob: Job? = null
+    @Volatile
+    private var instanceStopJob: Job? = null
+    @Volatile
+    private var isStopping: Boolean = false
 
     private val participantsBroadcastLock = Mutex()
     private val sessions = ConcurrentHashMap<String, DefaultWebSocketServerSession>()
@@ -85,7 +100,9 @@ class SignalingServer {
                 put("participants", participantsList)
             }
 
-            _incomingMessages.tryEmit(Pair("HOST", msg))
+            if (!isStopping) {
+                _incomingMessages.tryEmit(Pair("HOST", msg))
+            }
             val msgString = msg.toString()
             sessions.values.toList().forEach { session ->
                 try {
@@ -128,7 +145,9 @@ class SignalingServer {
                 put("peerIp", removedIp)
             }
         }
-        _incomingMessages.tryEmit(Pair(peerId, leaveMsg))
+        if (!isStopping) {
+            _incomingMessages.tryEmit(Pair(peerId, leaveMsg))
+        }
 
         if (shouldBroadcast) {
             withContext(NonCancellable) {
@@ -182,16 +201,53 @@ class SignalingServer {
         return suppliedPin.isNotEmpty() && SecurityUtils.constantTimeEquals(suppliedPin, expectedPin)
     }
 
-    suspend fun startServer(port: Int = 8080) {
-        withTimeoutOrNull(800L) { lastStopJob?.join() }
-        Log.d("SignalingServer", "Starting Ktor WebSocket server on port $port")
+    private suspend fun awaitPortReleased(port: Int, maxWaitMs: Long = 400L) {
+        val deadline = System.currentTimeMillis() + maxWaitMs
+        while (System.currentTimeMillis() < deadline) {
+            val free = try {
+                ServerSocket().use { ss ->
+                    ss.reuseAddress = false
+                    ss.bind(InetSocketAddress(port))
+                }
+                true
+            } catch (_: Exception) {
+                false
+            }
+            if (free) return
+            delay(10L)
+        }
+    }
 
-        for (attempt in 1..5) {
-            try {
-                server = embeddedServer(CIO, port = port, host = "0.0.0.0") {
+    @OptIn(ExperimentalCoroutinesApi::class)
+    suspend fun startServer(port: Int = 8080) {
+        val thisStartJob = kotlin.coroutines.coroutineContext[Job]
+        val (myGen, prevStop, prevPortStop) = synchronized(engineLock) {
+            isStopping = false
+            activeStartJob = thisStartJob
+            Triple(serverLifecycleGen.incrementAndGet(), instanceStopJob, portStopJobs[port])
+        }
+        try {
+            withTimeoutOrNull(1000L) {
+                prevStop?.join()
+                prevPortStop?.join()
+            }
+            synchronized(engineLock) {
+                if (isStopping || serverLifecycleGen.get() != myGen) return
+                if (!serverScope.isActive) {
+                    serverScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+                }
+                activePort = port
+            }
+            _incomingMessages.resetReplayCache()
+            Log.d("SignalingServer", "Starting Ktor WebSocket server on port $port")
+
+            for (attempt in 1..5) {
+                if (synchronized(engineLock) { isStopping || serverLifecycleGen.get() != myGen }) return
+                try {
+                    val createdEngine = embeddedServer(CIO, port = port, host = "0.0.0.0") {
                     install(WebSockets) {
-                        pingPeriod = 4.seconds
-                        timeout = 6.seconds
+                        pingPeriod = 5.seconds
+                        timeout = 12.seconds
                         maxFrameSize = 65_536L
                         masking = false
                     }
@@ -204,7 +260,8 @@ class SignalingServer {
                                 return@webSocket
                             }
 
-                            val rawRemoteHost = this.call.request.origin.remoteHost
+                            // Use local.remoteAddress (InetSocketAddress.getHostString()) to avoid blocking reverse-DNS lookups
+                            val rawRemoteHost = this.call.request.local.remoteAddress
                             val cleanRemoteHost = extractCleanRemoteHost(rawRemoteHost)
 
                             if (!isRemoteAllowed(rawRemoteHost, requireLinkLocalIpv6)) {
@@ -234,7 +291,12 @@ class SignalingServer {
                                     if (frame is Frame.Text) {
                                         val message = frame.readText()
                                         if (message.length > 65_536) return@consumeEach
-                                        val json = JSONObject(message)
+                                        val json = try {
+                                            JSONObject(message)
+                                        } catch (e: JSONException) {
+                                            Log.w("SignalingServer", "Ignoring malformed JSON frame: ${e.message}")
+                                            return@consumeEach
+                                        }
                                         val type = json.optString("type")
 
                                         if (type == "PING") {
@@ -278,20 +340,20 @@ class SignalingServer {
                                                         .map { it.key }
                                                     for (staleId in staleIds) {
                                                         val staleSession = sessions[staleId]
-                                                        if (staleSession != null) {
+                                                        if (staleSession == null) {
+                                                            peerAudioChannels.remove(staleId)?.close()
+                                                            participantNames.remove(staleId)
+                                                            peerIpAddresses.remove(staleId)
+                                                        } else if (!staleSession.isActive) {
                                                             if (removePeerSession(staleId, expectedSession = staleSession, shouldBroadcast = false)) {
                                                                 evictedZombie = true
                                                                 stateChangedFromCleanup = true
                                                                 serverScope.launch {
                                                                     try {
-                                                                        staleSession.close(CloseReason(CloseReason.Codes.NORMAL, "Replaced by reconnect"))
+                                                                        staleSession.close(CloseReason(CloseReason.Codes.NORMAL, "Replaced dead session"))
                                                                     } catch (_: Exception) {}
                                                                 }
                                                             }
-                                                        } else {
-                                                            peerAudioChannels.remove(staleId)?.close()
-                                                            participantNames.remove(staleId)
-                                                            peerIpAddresses.remove(staleId)
                                                         }
                                                     }
                                                 }
@@ -416,14 +478,36 @@ class SignalingServer {
                                     )
                                 }
                             }
+                            }
+                        }
+                    }.start(wait = false)
+                    val aborted = synchronized(engineLock) {
+                        if (isStopping || serverLifecycleGen.get() != myGen) {
+                            true
+                        } else {
+                            server = createdEngine
+                            activePort = port
+                            false
                         }
                     }
-                }.start(wait = false)
-                return
-            } catch (e: Exception) {
-                Log.e("SignalingServer", "Failed to start Ktor server on port $port (attempt $attempt): ${e.message}")
-                if (attempt < 5) {
-                    delay(250L)
+                    if (aborted) {
+                        withContext(NonCancellable) {
+                            try { createdEngine.stop(0L, 1000L) } catch (_: Exception) {}
+                            awaitPortReleased(port)
+                        }
+                    }
+                    return
+                } catch (e: Exception) {
+                    Log.e("SignalingServer", "Failed to start Ktor server on port $port (attempt $attempt): ${e.message}")
+                    if (attempt < 5 && !synchronized(engineLock) { isStopping || serverLifecycleGen.get() != myGen }) {
+                        delay(250L)
+                    }
+                }
+            }
+        } finally {
+            synchronized(engineLock) {
+                if (activeStartJob === thisStartJob) {
+                    activeStartJob = null
                 }
             }
         }
@@ -457,20 +541,36 @@ class SignalingServer {
         }
     }
 
+    @OptIn(ExperimentalCoroutinesApi::class)
     fun stopServer() {
         Log.d("SignalingServer", "Stopping Ktor WebSocket server (async)")
-        val engineToStop = server
-        server = null
+        val engineToStop: ApplicationEngine?
+        val stoppedPort: Int?
+        val oldScope: CoroutineScope
+        val startToWait: Job?
+        synchronized(engineLock) {
+            isStopping = true
+            serverLifecycleGen.incrementAndGet()
+            engineToStop = server
+            server = null
+            stoppedPort = activePort
+            activePort = null
+            startToWait = activeStartJob
+            oldScope = serverScope
+            serverScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+        }
+
         val sessionsSnapshot = sessions.values.toList()
         sessions.clear()
         peerAudioChannels.values.forEach { it.close() }
         peerAudioChannels.clear()
         participantNames.clear()
         peerIpAddresses.clear()
+        _incomingMessages.resetReplayCache()
 
-        lastStopJob = serverScope.launch {
+        val stopJob = CoroutineScope(Dispatchers.IO + SupervisorJob()).launch {
             val msg = JSONObject().apply { put("type", "SESSION_CLOSED") }.toString()
-            withTimeoutOrNull(300L) {
+            withTimeoutOrNull(250L) {
                 coroutineScope {
                     sessionsSnapshot.forEach { session ->
                         launch {
@@ -483,21 +583,47 @@ class SignalingServer {
                 }
             }
             try {
-                engineToStop?.stop(100, 350)
+                engineToStop?.stop(0L, 1000L)
             } catch (_: Exception) {}
+            try {
+                startToWait?.join()
+            } catch (_: Exception) {}
+            if (stoppedPort != null) {
+                awaitPortReleased(stoppedPort)
+            }
+            try {
+                oldScope.cancel()
+            } catch (_: Exception) {}
+            _incomingMessages.resetReplayCache()
+        }
+        synchronized(engineLock) {
+            instanceStopJob = stopJob
+            if (stoppedPort != null) {
+                portStopJobs[stoppedPort] = stopJob
+            }
+        }
+        if (stoppedPort != null) {
+            stopJob.invokeOnCompletion {
+                portStopJobs.remove(stoppedPort, stopJob)
+            }
         }
     }
 
-    suspend fun stopServerAndAwait(timeoutMs: Long = 500L) {
+    @OptIn(ExperimentalCoroutinesApi::class)
+    suspend fun stopServerAndAwait(timeoutMs: Long = 1000L) {
         stopServer()
-        withTimeoutOrNull(timeoutMs) {
-            lastStopJob?.join()
+        val (startToWait, stopToWait) = synchronized(engineLock) {
+            activeStartJob to instanceStopJob
         }
+        withTimeoutOrNull(timeoutMs) {
+            startToWait?.join()
+            stopToWait?.join()
+        }
+        _incomingMessages.resetReplayCache()
     }
 
     companion object {
-        @Volatile
-        private var lastStopJob: Job? = null
+        private val portStopJobs = ConcurrentHashMap<Int, Job>()
 
         internal fun isOriginRejected(originHeader: String?): Boolean {
             return !originHeader.isNullOrBlank()
@@ -515,9 +641,25 @@ class SignalingServer {
             if (!requireLinkLocalIpv6) return true
             val unbracketed = rawRemoteHost.trim().removePrefix("[").removeSuffix("]")
             val hostPart = unbracketed.substringBefore('%').lowercase()
-            val zonePart = unbracketed.substringAfter('%', "").lowercase()
-            if (zonePart == "wlan0") return false
-            return hostPart.startsWith("fe80:")
+            val zonePart = unbracketed.substringAfter('%', "")
+            if (!hostPart.startsWith("fe80:")) return false
+            if (zonePart.isNotEmpty()) {
+                val iface = try {
+                    val idx = if (zonePart.all { it.isDigit() }) zonePart.toIntOrNull() else null
+                    if (idx != null) {
+                        NetworkInterface.getByIndex(idx)
+                    } else {
+                        NetworkInterface.getByName(zonePart)
+                    }
+                } catch (_: Exception) {
+                    null
+                }
+                if (iface != null) {
+                    return iface.name.lowercase().startsWith("aware_data")
+                }
+                if (zonePart.equals("wlan0", ignoreCase = true)) return false
+            }
+            return true
         }
     }
 }

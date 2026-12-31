@@ -418,6 +418,13 @@ class NanImpl(private val context: Context) : LocalNetworkManager {
                             awareSession = null
                         }
 
+                        override fun onSessionTerminated() {
+                            if (gen == sessionGen.get() && dGen == discoveryGen.get()) {
+                                Log.w("NanImpl", "Passive NAN Subscribe session terminated by firmware")
+                                subscribeSession = null
+                            }
+                        }
+
                         override fun onServiceDiscovered(
                             peerHandle: PeerHandle,
                             serviceSpecificInfo: ByteArray,

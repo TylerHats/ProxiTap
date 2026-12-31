@@ -12,19 +12,25 @@ class HardwarePttManager(
     context: Context,
     private val onToggleMute: () -> Unit
 ) {
+    private val lock = Any()
     private var mediaSession: MediaSession? = null
 
+    @Volatile
     private var isVoiceCallActive: Boolean = false
+    @Volatile
+    private var isReleased: Boolean = false
 
+    @Volatile
     var isHardwarePttEnabled: Boolean = false
         set(value) {
-            field = value
-            updateSessionActiveState()
+            synchronized(lock) {
+                field = value
+                updateSessionActiveStateLocked()
+            }
         }
 
     init {
-        mediaSession = MediaSession(context, "ProxiTap_PTT")
-
+        val session = MediaSession(context, "ProxiTap_PTT")
         val state = PlaybackState.Builder()
             .setActions(
                 PlaybackState.ACTION_PLAY_PAUSE or
@@ -33,11 +39,11 @@ class HardwarePttManager(
             )
             .setState(PlaybackState.STATE_PLAYING, PlaybackState.PLAYBACK_POSITION_UNKNOWN, 1.0f)
             .build()
-        mediaSession?.setPlaybackState(state)
+        session.setPlaybackState(state)
 
-        mediaSession?.setCallback(object : MediaSession.Callback() {
+        session.setCallback(object : MediaSession.Callback() {
             override fun onMediaButtonEvent(mediaButtonIntent: Intent): Boolean {
-                if (!isVoiceCallActive || !isHardwarePttEnabled) {
+                if (isReleased || !isVoiceCallActive || !isHardwarePttEnabled) {
                     return super.onMediaButtonEvent(mediaButtonIntent)
                 }
 
@@ -63,30 +69,53 @@ class HardwarePttManager(
                 return super.onMediaButtonEvent(mediaButtonIntent)
             }
         })
+        mediaSession = session
     }
 
-    private fun updateSessionActiveState() {
+    private fun updateSessionActiveStateLocked() {
+        val session = mediaSession ?: return
+        if (isReleased) return
+        val desiredActive = isVoiceCallActive && isHardwarePttEnabled
         try {
-            mediaSession?.isActive = isVoiceCallActive && isHardwarePttEnabled
+            if (session.isActive != desiredActive) {
+                session.isActive = desiredActive
+            }
         } catch (_: Exception) {}
     }
 
     fun start() {
-        isVoiceCallActive = true
-        updateSessionActiveState()
+        synchronized(lock) {
+            if (isReleased) return
+            isVoiceCallActive = true
+            updateSessionActiveStateLocked()
+        }
     }
 
     fun stop() {
-        isVoiceCallActive = false
-        updateSessionActiveState()
+        synchronized(lock) {
+            isVoiceCallActive = false
+            updateSessionActiveStateLocked()
+        }
     }
 
     fun release() {
-        isVoiceCallActive = false
-        try {
-            mediaSession?.isActive = false
-            mediaSession?.release()
-        } catch (_: Exception) {}
-        mediaSession = null
+        synchronized(lock) {
+            if (isReleased) return
+            isReleased = true
+            isVoiceCallActive = false
+            val session = mediaSession
+            mediaSession = null
+            if (session != null) {
+                try {
+                    session.isActive = false
+                } catch (_: Exception) {}
+                try {
+                    session.setCallback(null)
+                } catch (_: Exception) {}
+                try {
+                    session.release()
+                } catch (_: Exception) {}
+            }
+        }
     }
 }

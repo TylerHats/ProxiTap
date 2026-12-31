@@ -302,6 +302,7 @@ fun ProxiTapApp() {
                 val svc = callService
                 if (hostNetworkReady && svc != null && !hasJoined) {
                     val intent = Intent(context, CallService::class.java).apply {
+                        putExtra("start_epoch", svc.allocateStartEpoch())
                         putExtra("isMediaLobby", isMediaLobby)
                         putExtra("isBidirectional", isBidirectional)
                         putExtra("isGroupVoice", isGroupVoice)
@@ -452,6 +453,7 @@ fun ProxiTapApp() {
                         if (joined) {
                             val requiresProj = isMediaLobby && isBidirectional && !isGroupVoice && captureIntentData != null
                             val intent = Intent(context, CallService::class.java).apply {
+                                callService?.let { putExtra("start_epoch", it.allocateStartEpoch()) }
                                 putExtra("isMediaLobby", isMediaLobby)
                                 putExtra("isBidirectional", isBidirectional)
                                 putExtra("isGroupVoice", isGroupVoice)
@@ -542,11 +544,12 @@ fun ProxiTapApp() {
                     }
                 }
                 val filter = IntentFilter("com.tylerhats.proxitap.CALL_ENDED")
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    context.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
-                } else {
-                    context.registerReceiver(receiver, filter)
-                }
+                ContextCompat.registerReceiver(
+                    context,
+                    receiver,
+                    filter,
+                    ContextCompat.RECEIVER_NOT_EXPORTED
+                )
                 onDispose {
                     try { context.unregisterReceiver(receiver) } catch (_: Exception) {}
                     activity?.volumeControlStream = AudioManager.USE_DEFAULT_STREAM_TYPE

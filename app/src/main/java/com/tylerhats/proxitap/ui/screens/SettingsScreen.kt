@@ -7,9 +7,9 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.unit.dp
-
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.unit.dp
 import kotlin.math.roundToInt
 
 @Composable
@@ -208,7 +208,8 @@ fun SettingsScreen(
                         opusDtx = it
                         prefs.edit().putBoolean("opus_dtx", it).apply()
                     },
-                    enabled = isHost
+                    enabled = isHost,
+                    modifier = Modifier.testTag("switch_opus_dtx")
                 )
             }
             
@@ -369,7 +370,8 @@ fun SettingsScreen(
                     },
                     valueRange = 2f..8f,
                     steps = 5,
-                    enabled = isHost
+                    enabled = isHost,
+                    modifier = Modifier.testTag("slider_max_participants")
                 )
                 Text(
                     text = "Includes the host. Higher limits may reduce Wi-Fi Aware reliability.",
@@ -421,7 +423,8 @@ fun SettingsScreen(
                     onCheckedChange = { 
                         hardwarePtt = it
                         prefs.edit().putBoolean("hardware_ptt", it).apply()
-                    }
+                    },
+                    modifier = Modifier.testTag("switch_hardware_ptt")
                 )
             }
         }

@@ -27,10 +27,23 @@ class AudioManagerCompat(
 
     private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val stateLock = Any()
+    private val knownLock = Any()
+    private val focusLock = Any()
+    private val verifyLock = Any()
+
+    @Volatile
     private var isBluetoothScoStarted = false
+    @Volatile
     private var isStarted = false
+    @Volatile
     private var isVoiceMode = true
+    @Volatile
     private var useBluetoothMic = true
+    @Volatile
+    private var isDeviceCallbackRegistered = false
+    @Volatile
+    private var isCommListenerRegistered = false
     private var activeFocusRequest: AudioFocusRequest? = null
     private var pendingVerifyRunnable: Runnable? = null
 
@@ -107,7 +120,9 @@ class AudioManagerCompat(
             if (!isStarted || addedDevices == null) return
 
             // Ignore already-known devices fired immediately upon registerAudioDeviceCallback
-            val newlyAdded = addedDevices.filter { it.type in headsetTypes && knownHeadsetDeviceIds.add(it.id) }
+            val newlyAdded = synchronized(knownLock) {
+                addedDevices.filter { it.type in headsetTypes && knownHeadsetDeviceIds.add(it.id) }
+            }
             if (newlyAdded.isEmpty()) return
 
             val hadHeadset = _isHeadsetAvailable.value
@@ -125,11 +140,14 @@ class AudioManagerCompat(
 
         override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>?) {
             if (!isStarted || removedDevices == null) return
-            var removedHeadset = false
-            for (d in removedDevices) {
-                if (knownHeadsetDeviceIds.remove(d.id)) {
-                    removedHeadset = true
+            val removedHeadset = synchronized(knownLock) {
+                var removed = false
+                for (d in removedDevices) {
+                    if (knownHeadsetDeviceIds.remove(d.id)) {
+                        removed = true
+                    }
                 }
+                removed
             }
             if (!removedHeadset) return
 
@@ -150,48 +168,67 @@ class AudioManagerCompat(
     private val commDeviceListener = AudioManager.OnCommunicationDeviceChangedListener { device ->
         if (!isStarted) return@OnCommunicationDeviceChangedListener
         Log.d("AudioManagerCompat", "System communicationDevice changed to: ${device?.productName} (type=${device?.type})")
-        if (_currentRoute.value == AudioRoute.HEADSET && isVoiceMode) {
-            val inputDev = resolveHeadsetInputDevice()
-            val outputDev = resolveHeadsetOutputDevice(device)
-            onDevicesSelected(AudioRoute.HEADSET, inputDev, outputDev)
+        val selection = synchronized(stateLock) {
+            if (!isStarted || _currentRoute.value != AudioRoute.HEADSET || !isVoiceMode) {
+                null
+            } else {
+                val inputDev = resolveHeadsetInputDevice()
+                val outputDev = resolveHeadsetOutputDevice(device)
+                Triple(AudioRoute.HEADSET, inputDev, outputDev)
+            }
+        }
+        if (selection != null) {
+            onDevicesSelected(selection.first, selection.second, selection.third)
         }
     }
 
     private fun snapshotHeadsetDeviceIds() {
-        knownHeadsetDeviceIds.clear()
-        try {
-            audioManager.getDevices(AudioManager.GET_DEVICES_ALL)
-                .filter { it.type in headsetTypes }
+        val devices = try {
+            audioManager.getDevices(AudioManager.GET_DEVICES_INPUTS or AudioManager.GET_DEVICES_OUTPUTS)
+        } catch (_: Exception) {
+            emptyArray()
+        }
+        synchronized(knownLock) {
+            knownHeadsetDeviceIds.clear()
+            devices.filter { it.type in headsetTypes }
                 .forEach { knownHeadsetDeviceIds.add(it.id) }
-        } catch (_: Exception) {}
+        }
     }
 
     private fun requestFocusIfNeeded(voiceMode: Boolean, requestFocus: Boolean) {
-        abandonAudioFocus()
-        if (!requestFocus) return
-        val attrs = AudioAttributes.Builder()
-            .setUsage(if (voiceMode) AudioAttributes.USAGE_VOICE_COMMUNICATION else AudioAttributes.USAGE_MEDIA)
-            .setContentType(if (voiceMode) AudioAttributes.CONTENT_TYPE_SPEECH else AudioAttributes.CONTENT_TYPE_MUSIC)
-            .build()
-        val gainType = if (voiceMode) {
-            AudioManager.AUDIOFOCUS_GAIN_TRANSIENT
-        } else {
-            AudioManager.AUDIOFOCUS_GAIN
-        }
-        val req = AudioFocusRequest.Builder(gainType)
-            .setAudioAttributes(attrs)
-            .setWillPauseWhenDucked(false)
-            .setOnAudioFocusChangeListener { /* ProxiTap manages call lifecycle explicitly */ }
-            .build()
-        activeFocusRequest = req
-        try {
-            audioManager.requestAudioFocus(req)
-        } catch (e: Exception) {
-            Log.w("AudioManagerCompat", "AudioFocus request failed: ${e.message}")
+        synchronized(focusLock) {
+            abandonAudioFocusLocked()
+            if (!requestFocus) return
+            val attrs = AudioAttributes.Builder()
+                .setUsage(if (voiceMode) AudioAttributes.USAGE_VOICE_COMMUNICATION else AudioAttributes.USAGE_MEDIA)
+                .setContentType(if (voiceMode) AudioAttributes.CONTENT_TYPE_SPEECH else AudioAttributes.CONTENT_TYPE_MUSIC)
+                .build()
+            val gainType = if (voiceMode) {
+                AudioManager.AUDIOFOCUS_GAIN_TRANSIENT
+            } else {
+                AudioManager.AUDIOFOCUS_GAIN
+            }
+            val req = AudioFocusRequest.Builder(gainType)
+                .setAudioAttributes(attrs)
+                .setWillPauseWhenDucked(false)
+                .setOnAudioFocusChangeListener { /* ProxiTap manages call lifecycle explicitly */ }
+                .build()
+            activeFocusRequest = req
+            try {
+                audioManager.requestAudioFocus(req)
+            } catch (e: Exception) {
+                Log.w("AudioManagerCompat", "AudioFocus request failed: ${e.message}")
+            }
         }
     }
 
     private fun abandonAudioFocus() {
+        synchronized(focusLock) {
+            abandonAudioFocusLocked()
+        }
+    }
+
+    private fun abandonAudioFocusLocked() {
         val req = activeFocusRequest ?: return
         activeFocusRequest = null
         try {
@@ -200,92 +237,125 @@ class AudioManagerCompat(
     }
 
     fun startCallMode(voiceMode: Boolean, useBtMic: Boolean, requestFocus: Boolean = true) {
-        if (isStarted) {
-            stopCallMode()
+        val selection: Triple<AudioRoute, AudioDeviceInfo?, AudioDeviceInfo?>
+        synchronized(stateLock) {
+            if (isStarted) {
+                stopCallModeLocked()
+            }
+            isVoiceMode = voiceMode
+            useBluetoothMic = useBtMic
+            isStarted = true
+
+            requestFocusIfNeeded(voiceMode, requestFocus)
+            try {
+                audioManager.mode = if (isVoiceMode) AudioManager.MODE_IN_COMMUNICATION else AudioManager.MODE_NORMAL
+            } catch (e: Exception) {
+                Log.w("AudioManagerCompat", "Failed setting audio mode: ${e.message}")
+            }
+
+            snapshotHeadsetDeviceIds()
+
+            try {
+                audioManager.registerAudioDeviceCallback(deviceCallback, mainHandler)
+                isDeviceCallbackRegistered = true
+            } catch (e: Exception) {
+                Log.e("AudioManagerCompat", "Error registering AudioDeviceCallback", e)
+            }
+            try {
+                audioManager.addOnCommunicationDeviceChangedListener(context.mainExecutor, commDeviceListener)
+                isCommListenerRegistered = true
+            } catch (e: Exception) {
+                Log.e("AudioManagerCompat", "Error adding OnCommunicationDeviceChangedListener", e)
+            }
+
+            val hasHeadset = detectHeadsetAvailable()
+            _isHeadsetAvailable.value = hasHeadset
+
+            val initialRoute = when {
+                hasHeadset -> AudioRoute.HEADSET
+                isVoiceMode -> AudioRoute.EARPIECE
+                else -> AudioRoute.SPEAKER
+            }
+            Log.d("AudioManagerCompat", "Starting audio routing (voiceMode=$voiceMode, useBtMic=$useBtMic, hasHeadset=$hasHeadset) -> $initialRoute")
+            selection = applyRouteLocked(initialRoute)
         }
-        isVoiceMode = voiceMode
-        useBluetoothMic = useBtMic
-        isStarted = true
-
-        requestFocusIfNeeded(voiceMode, requestFocus)
-        audioManager.mode = if (isVoiceMode) AudioManager.MODE_IN_COMMUNICATION else AudioManager.MODE_NORMAL
-
-        snapshotHeadsetDeviceIds()
-
-        try {
-            audioManager.registerAudioDeviceCallback(deviceCallback, mainHandler)
-        } catch (e: Exception) {
-            Log.e("AudioManagerCompat", "Error registering AudioDeviceCallback", e)
-        }
-        try {
-            audioManager.addOnCommunicationDeviceChangedListener(context.mainExecutor, commDeviceListener)
-        } catch (e: Exception) {
-            Log.e("AudioManagerCompat", "Error adding OnCommunicationDeviceChangedListener", e)
-        }
-
-        val hasHeadset = detectHeadsetAvailable()
-        _isHeadsetAvailable.value = hasHeadset
-
-        val initialRoute = when {
-            hasHeadset -> AudioRoute.HEADSET
-            isVoiceMode -> AudioRoute.EARPIECE
-            else -> AudioRoute.SPEAKER
-        }
-        Log.d("AudioManagerCompat", "Starting audio routing (voiceMode=$voiceMode, useBtMic=$useBtMic, hasHeadset=$hasHeadset) -> $initialRoute")
-        applyRoute(initialRoute)
+        onDevicesSelected(selection.first, selection.second, selection.third)
     }
 
     fun updateBluetoothMicPreference(useBtMic: Boolean) {
-        useBluetoothMic = useBtMic
-        if (isStarted && _currentRoute.value == AudioRoute.HEADSET) {
-            applyRoute(AudioRoute.HEADSET)
+        val selection: Triple<AudioRoute, AudioDeviceInfo?, AudioDeviceInfo?>? = synchronized(stateLock) {
+            useBluetoothMic = useBtMic
+            if (isStarted && _currentRoute.value == AudioRoute.HEADSET) {
+                applyRouteLocked(AudioRoute.HEADSET)
+            } else {
+                null
+            }
+        }
+        if (selection != null) {
+            onDevicesSelected(selection.first, selection.second, selection.third)
         }
     }
 
     fun cycleAudioRoute() {
-        val hasHeadset = detectHeadsetAvailable()
-        _isHeadsetAvailable.value = hasHeadset
+        var toastMsg: String? = null
+        val selection: Triple<AudioRoute, AudioDeviceInfo?, AudioDeviceInfo?> = synchronized(stateLock) {
+            val hasHeadset = detectHeadsetAvailable()
+            _isHeadsetAvailable.value = hasHeadset
 
-        val nextRoute = if (isVoiceMode) {
-            if (hasHeadset) {
-                when (_currentRoute.value) {
-                    AudioRoute.HEADSET -> AudioRoute.SPEAKER
-                    AudioRoute.SPEAKER -> AudioRoute.EARPIECE
-                    AudioRoute.EARPIECE -> AudioRoute.HEADSET
+            val nextRoute = if (isVoiceMode) {
+                if (hasHeadset) {
+                    when (_currentRoute.value) {
+                        AudioRoute.HEADSET -> AudioRoute.SPEAKER
+                        AudioRoute.SPEAKER -> AudioRoute.EARPIECE
+                        AudioRoute.EARPIECE -> AudioRoute.HEADSET
+                    }
+                } else {
+                    when (_currentRoute.value) {
+                        AudioRoute.SPEAKER -> AudioRoute.EARPIECE
+                        else -> AudioRoute.SPEAKER
+                    }
                 }
             } else {
-                when (_currentRoute.value) {
-                    AudioRoute.SPEAKER -> AudioRoute.EARPIECE
-                    else -> AudioRoute.SPEAKER
+                if (hasHeadset) {
+                    when (_currentRoute.value) {
+                        AudioRoute.HEADSET -> AudioRoute.SPEAKER
+                        else -> AudioRoute.HEADSET
+                    }
+                } else {
+                    toastMsg = "No earbuds or headphones detected"
+                    AudioRoute.SPEAKER
                 }
             }
-        } else {
-            if (hasHeadset) {
-                when (_currentRoute.value) {
-                    AudioRoute.HEADSET -> AudioRoute.SPEAKER
-                    else -> AudioRoute.HEADSET
-                }
-            } else {
-                onStatusToast("No earbuds or headphones detected")
-                AudioRoute.SPEAKER
-            }
+            applyRouteLocked(nextRoute)
         }
-
-        applyRoute(nextRoute)
+        toastMsg?.let { onStatusToast(it) }
+        onDevicesSelected(selection.first, selection.second, selection.third)
     }
 
     private fun cancelPendingVerify() {
-        pendingVerifyRunnable?.let { mainHandler.removeCallbacks(it) }
-        pendingVerifyRunnable = null
+        synchronized(verifyLock) {
+            pendingVerifyRunnable?.let { mainHandler.removeCallbacks(it) }
+            pendingVerifyRunnable = null
+        }
     }
 
     fun applyRoute(route: AudioRoute) {
+        val selection = synchronized(stateLock) {
+            applyRouteLocked(route)
+        }
+        onDevicesSelected(selection.first, selection.second, selection.third)
+    }
+
+    private fun applyRouteLocked(route: AudioRoute): Triple<AudioRoute, AudioDeviceInfo?, AudioDeviceInfo?> {
         cancelPendingVerify()
-        _currentRoute.value = route
+        val effectiveRoute = if (!isVoiceMode && route == AudioRoute.EARPIECE) AudioRoute.SPEAKER else route
+        _currentRoute.value = effectiveRoute
+        var selectedInput: AudioDeviceInfo? = null
+        var selectedOutput: AudioDeviceInfo? = null
         try {
             if (isVoiceMode) {
                 audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
-                when (route) {
+                when (effectiveRoute) {
                     AudioRoute.HEADSET -> {
                         val commDevice = findHeadsetCommunicationDevice()
                         var commSet = false
@@ -311,19 +381,27 @@ class AudioManagerCompat(
                             stopScoIfNeeded()
                         }
 
-                        val inputDev = resolveHeadsetInputDevice()
-                        val outputDev = resolveHeadsetOutputDevice(commDevice)
-                        onDevicesSelected(AudioRoute.HEADSET, inputDev, outputDev)
+                        selectedInput = resolveHeadsetInputDevice()
+                        selectedOutput = resolveHeadsetOutputDevice(commDevice)
 
                         val verify = Runnable {
-                            if (isStarted && _currentRoute.value == AudioRoute.HEADSET) {
-                                val delayedIn = resolveHeadsetInputDevice()
-                                val delayedOut = resolveHeadsetOutputDevice(findHeadsetCommunicationDevice())
-                                onDevicesSelected(AudioRoute.HEADSET, delayedIn, delayedOut)
+                            val delayedSelection = synchronized(stateLock) {
+                                if (isStarted && _currentRoute.value == AudioRoute.HEADSET) {
+                                    val delayedIn = resolveHeadsetInputDevice()
+                                    val delayedOut = resolveHeadsetOutputDevice(findHeadsetCommunicationDevice())
+                                    Triple(AudioRoute.HEADSET, delayedIn, delayedOut)
+                                } else {
+                                    null
+                                }
+                            }
+                            if (delayedSelection != null) {
+                                onDevicesSelected(delayedSelection.first, delayedSelection.second, delayedSelection.third)
                             }
                         }
-                        pendingVerifyRunnable = verify
-                        mainHandler.postDelayed(verify, 400L)
+                        synchronized(verifyLock) {
+                            pendingVerifyRunnable = verify
+                            mainHandler.postDelayed(verify, 400L)
+                        }
                     }
                     AudioRoute.SPEAKER -> {
                         stopScoIfNeeded()
@@ -343,9 +421,8 @@ class AudioManagerCompat(
                             @Suppress("DEPRECATION")
                             audioManager.isSpeakerphoneOn = true
                         }
-                        val builtinMic = findBuiltinMicDevice()
-                        val speakerOut = findBuiltinSpeakerOutputDevice() ?: speakerComm
-                        onDevicesSelected(AudioRoute.SPEAKER, builtinMic, speakerOut)
+                        selectedInput = findBuiltinMicDevice()
+                        selectedOutput = findBuiltinSpeakerOutputDevice() ?: speakerComm
                     }
                     AudioRoute.EARPIECE -> {
                         stopScoIfNeeded()
@@ -365,9 +442,8 @@ class AudioManagerCompat(
                             @Suppress("DEPRECATION")
                             audioManager.isSpeakerphoneOn = false
                         }
-                        val builtinMic = findBuiltinMicDevice()
-                        val earpieceOut = findBuiltinEarpieceOutputDevice() ?: earpieceComm
-                        onDevicesSelected(AudioRoute.EARPIECE, builtinMic, earpieceOut)
+                        selectedInput = findBuiltinMicDevice()
+                        selectedOutput = findBuiltinEarpieceOutputDevice() ?: earpieceComm
                     }
                 }
             } else {
@@ -375,21 +451,19 @@ class AudioManagerCompat(
                 audioManager.mode = AudioManager.MODE_NORMAL
                 stopScoIfNeeded()
                 try { audioManager.clearCommunicationDevice() } catch (_: Exception) {}
-                when (route) {
+                when (effectiveRoute) {
                     AudioRoute.HEADSET -> {
-                        val outDev = findMediaHeadsetOutputDevice()
-                        onDevicesSelected(AudioRoute.HEADSET, null, outDev)
+                        selectedOutput = findMediaHeadsetOutputDevice()
                     }
                     AudioRoute.SPEAKER, AudioRoute.EARPIECE -> {
-                        _currentRoute.value = AudioRoute.SPEAKER
-                        val speakerOut = findBuiltinSpeakerOutputDevice()
-                        onDevicesSelected(AudioRoute.SPEAKER, null, speakerOut)
+                        selectedOutput = findBuiltinSpeakerOutputDevice()
                     }
                 }
             }
         } catch (e: Exception) {
-            Log.e("AudioManagerCompat", "Error applying audio route $route", e)
+            Log.e("AudioManagerCompat", "Error applying audio route $effectiveRoute", e)
         }
+        return Triple(effectiveRoute, selectedInput, selectedOutput)
     }
 
     private fun resolveHeadsetInputDevice(): AudioDeviceInfo? {
@@ -418,25 +492,42 @@ class AudioManagerCompat(
     }
 
     fun stopCallMode() {
+        synchronized(stateLock) {
+            stopCallModeLocked()
+        }
+    }
+
+    private fun stopCallModeLocked() {
+        val wasActive = isStarted || isDeviceCallbackRegistered || isCommListenerRegistered || activeFocusRequest != null
         isStarted = false
         cancelPendingVerify()
         mainHandler.removeCallbacksAndMessages(null)
-        knownHeadsetDeviceIds.clear()
-        try {
-            audioManager.unregisterAudioDeviceCallback(deviceCallback)
-        } catch (_: Exception) {}
-        try {
-            audioManager.removeOnCommunicationDeviceChangedListener(commDeviceListener)
-        } catch (_: Exception) {}
-        stopScoIfNeeded()
-        try {
-            audioManager.clearCommunicationDevice()
-        } catch (_: Exception) {}
-        try {
-            @Suppress("DEPRECATION")
-            audioManager.isSpeakerphoneOn = false
-            audioManager.mode = AudioManager.MODE_NORMAL
-        } catch (_: Exception) {}
+        synchronized(knownLock) {
+            knownHeadsetDeviceIds.clear()
+        }
+        if (isDeviceCallbackRegistered) {
+            isDeviceCallbackRegistered = false
+            try {
+                audioManager.unregisterAudioDeviceCallback(deviceCallback)
+            } catch (_: Exception) {}
+        }
+        if (isCommListenerRegistered) {
+            isCommListenerRegistered = false
+            try {
+                audioManager.removeOnCommunicationDeviceChangedListener(commDeviceListener)
+            } catch (_: Exception) {}
+        }
+        if (wasActive) {
+            stopScoIfNeeded()
+            try {
+                audioManager.clearCommunicationDevice()
+            } catch (_: Exception) {}
+            try {
+                @Suppress("DEPRECATION")
+                audioManager.isSpeakerphoneOn = false
+                audioManager.mode = AudioManager.MODE_NORMAL
+            } catch (_: Exception) {}
+        }
         abandonAudioFocus()
     }
 

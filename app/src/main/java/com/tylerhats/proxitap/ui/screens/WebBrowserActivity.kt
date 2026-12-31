@@ -4,26 +4,30 @@ import android.content.Intent
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.setValue
 import com.tylerhats.proxitap.ui.theme.ProxiTapTheme
 import com.tylerhats.proxitap.util.SecurityUtils
+import kotlinx.coroutines.flow.MutableStateFlow
+
+private data class IncomingUrlState(
+    val url: String? = null,
+    val trigger: Int = 0
+)
 
 class WebBrowserActivity : ComponentActivity() {
 
-    private var incomingUrl by mutableStateOf<String?>(null)
-    private var incomingTrigger by mutableIntStateOf(0)
+    private val incomingState = MutableStateFlow(IncomingUrlState())
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         handleIncomingIntent(intent)
         setContent {
+            val nav by incomingState.collectAsState()
             ProxiTapTheme {
                 WebBrowserScreen(
-                    initialUrl = incomingUrl,
-                    loadTrigger = incomingTrigger,
+                    initialUrl = nav.url,
+                    loadTrigger = nav.trigger,
                     onCloseClick = { finish() }
                 )
             }
@@ -37,13 +41,21 @@ class WebBrowserActivity : ComponentActivity() {
     }
 
     private fun handleIncomingIntent(intent: Intent?) {
-        if (intent?.action == Intent.ACTION_SEND && intent.type?.startsWith("text/") == true) {
-            val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)
-            val extracted = SecurityUtils.extractFirstHttpUrl(sharedText)
-            if (extracted != null) {
-                incomingUrl = extracted
-                incomingTrigger++
+        if (intent == null) return
+        val extracted = when {
+            intent.action == Intent.ACTION_SEND && (intent.type == null || intent.type?.startsWith("text/") == true) -> {
+                SecurityUtils.extractFirstHttpUrl(intent.getStringExtra(Intent.EXTRA_TEXT))
             }
+            intent.action == Intent.ACTION_VIEW -> {
+                SecurityUtils.extractFirstHttpUrl(intent.dataString)
+            }
+            else -> null
+        }
+        if (extracted != null) {
+            incomingState.value = IncomingUrlState(
+                url = extracted,
+                trigger = incomingState.value.trigger + 1
+            )
         }
     }
 }

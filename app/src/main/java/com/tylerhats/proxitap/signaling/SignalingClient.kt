@@ -16,6 +16,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import org.json.JSONException
 import org.json.JSONObject
 import kotlin.time.Duration.Companion.milliseconds
 
@@ -34,10 +35,10 @@ class SignalingClient(
 
     private val client = HttpClient(CIO) {
         install(WebSockets) {
-            pingInterval = 4_000.milliseconds
+            pingInterval = 5_000.milliseconds
         }
         engine {
-            requestTimeout = 3_000L
+            requestTimeout = 5_000L
         }
     }
 
@@ -101,8 +102,10 @@ class SignalingClient(
         }
     }
 
+    @OptIn(ExperimentalCoroutinesApi::class)
     fun connect(myPeerId: String, deviceName: String, pin: String = "", sessionId: String = "") {
         isIntentionallyDisconnected = false
+        _incomingMessages.resetReplayCache()
         joinPeerId = myPeerId
         joinDeviceName = deviceName
         joinPin = pin
@@ -145,6 +148,10 @@ class SignalingClient(
                         port = port,
                         path = "/signaling"
                     ) {
+                        if (currentHostIp != targetHost || isIntentionallyDisconnected) {
+                            try { close(CloseReason(CloseReason.Codes.NORMAL, "Target updated")) } catch (_: Exception) {}
+                            return@webSocket
+                        }
                         session = this
                         val wasReconnect = everConnected || consecutiveFailures >= 2
                         everConnected = true
@@ -175,7 +182,12 @@ class SignalingClient(
                                 if (isIntentionallyDisconnected) return@consumeEach
                                 if (frame is Frame.Text) {
                                     val text = frame.readText()
-                                    val json = JSONObject(text)
+                                    val json = try {
+                                        JSONObject(text)
+                                    } catch (e: JSONException) {
+                                        Log.w("SignalingClient", "Ignoring malformed JSON frame: ${e.message}")
+                                        return@consumeEach
+                                    }
                                     val type = json.optString("type")
                                     if (type == "SESSION_CLOSED" || type == "REJECT") {
                                         Log.d("SignalingClient", "Received $type from host. Disconnecting intentionally.")
@@ -239,6 +251,7 @@ class SignalingClient(
     }
 
     fun sendMessage(json: JSONObject) {
+        if (isIntentionallyDisconnected) return
         val activeSession = session ?: return
         connectionScope?.launch {
             try {
@@ -279,11 +292,13 @@ class SignalingClient(
         scopeToClose?.cancel()
     }
 
+    @OptIn(ExperimentalCoroutinesApi::class)
     fun disconnect() {
         Log.d("SignalingClient", "Disconnecting client")
         isIntentionallyDisconnected = true
         _connectionState.value = ConnectionState.DISCONNECTED
         while (outgoingAudioChannel.tryReceive().isSuccess) { /* clear */ }
+        _incomingMessages.resetReplayCache()
         val activeSession = session
         session = null
         val scopeToClose = connectionScope
@@ -293,11 +308,13 @@ class SignalingClient(
         }
     }
 
+    @OptIn(ExperimentalCoroutinesApi::class)
     suspend fun disconnectSuspend() {
         Log.d("SignalingClient", "Disconnecting client (suspend)")
         isIntentionallyDisconnected = true
         _connectionState.value = ConnectionState.DISCONNECTED
         while (outgoingAudioChannel.tryReceive().isSuccess) { /* clear */ }
+        _incomingMessages.resetReplayCache()
         val activeSession = session
         session = null
         val scopeToClose = connectionScope

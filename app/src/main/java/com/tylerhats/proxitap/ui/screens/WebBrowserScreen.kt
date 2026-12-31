@@ -89,6 +89,8 @@ fun WebBrowserScreen(
     var canGoForward by remember { mutableStateOf(false) }
     val webViewRef = remember { mutableStateOf<WebView?>(null) }
     var lastHandledTrigger by remember { mutableIntStateOf(0) }
+    var pendingTargetUrl by remember { mutableStateOf<String?>(null) }
+    var abortedUrlToIgnore by remember { mutableStateOf<String?>(null) }
 
     val isBookmarked = remember(currentUrl, bookmarks) {
         bookmarks.any { it.url.trimEnd('/') == currentUrl.trimEnd('/') }
@@ -102,8 +104,16 @@ fun WebBrowserScreen(
                 trimmed.contains(".") && !trimmed.contains(" ") -> "https://$trimmed"
                 else -> "https://www.google.com/search?q=" + URLEncoder.encode(trimmed, "UTF-8")
             }
-            webViewRef.value?.loadUrl(url)
+            val wv = webViewRef.value
+            val prevUrl = wv?.url
+            if (!prevUrl.isNullOrBlank() && prevUrl != url) {
+                abortedUrlToIgnore = prevUrl
+            }
+            pendingTargetUrl = url
+            wv?.stopLoading()
+            wv?.loadUrl(url)
             currentUrl = url
+            urlInput = url
         }
     }
 
@@ -112,8 +122,14 @@ fun WebBrowserScreen(
         val wv = webViewRef.value
         if (!target.isNullOrBlank() && wv != null && loadTrigger > 0 && loadTrigger != lastHandledTrigger) {
             lastHandledTrigger = loadTrigger
+            val prevUrl = wv.url
+            if (!prevUrl.isNullOrBlank() && prevUrl != target) {
+                abortedUrlToIgnore = prevUrl
+            }
+            pendingTargetUrl = target
             urlInput = target
             currentUrl = target
+            wv.stopLoading()
             wv.loadUrl(target)
         }
     }
@@ -151,6 +167,10 @@ fun WebBrowserScreen(
                         if (webViewRef.value?.canGoBack() == true) {
                             webViewRef.value?.goBack()
                         } else {
+                            pendingTargetUrl = null
+                            abortedUrlToIgnore = null
+                            webViewRef.value?.stopLoading()
+                            webViewRef.value?.loadUrl("about:blank")
                             currentUrl = "pt://newtab"
                             urlInput = ""
                         }
@@ -175,6 +195,9 @@ fun WebBrowserScreen(
                 }
                 IconButton(
                     onClick = {
+                        pendingTargetUrl = null
+                        abortedUrlToIgnore = null
+                        webViewRef.value?.stopLoading()
                         currentUrl = "pt://newtab"
                         urlInput = ""
                         canGoForward = webViewRef.value?.canGoForward() == true
@@ -259,9 +282,16 @@ fun WebBrowserScreen(
                                 override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                                     super.onPageStarted(view, url, favicon)
                                     url?.let {
-                                        if (it != "about:blank") {
-                                            currentUrl = it
-                                            urlInput = it
+                                        if (it.startsWith("http://") || it.startsWith("https://")) {
+                                            if (currentUrl == "pt://newtab" && pendingTargetUrl == null) {
+                                                return@let
+                                            }
+                                            if (pendingTargetUrl == null || it == pendingTargetUrl || it != abortedUrlToIgnore) {
+                                                pendingTargetUrl = null
+                                                abortedUrlToIgnore = null
+                                                currentUrl = it
+                                                urlInput = it
+                                            }
                                         }
                                     }
                                     canGoForward = view?.canGoForward() == true
@@ -270,9 +300,18 @@ fun WebBrowserScreen(
                                 override fun onPageFinished(view: WebView?, url: String?) {
                                     super.onPageFinished(view, url)
                                     url?.let {
-                                        if (it != "about:blank") {
-                                            currentUrl = it
-                                            urlInput = it
+                                        if (it.startsWith("http://") || it.startsWith("https://")) {
+                                            if (currentUrl == "pt://newtab" && pendingTargetUrl == null) {
+                                                return@let
+                                            }
+                                            if (pendingTargetUrl != null && it == abortedUrlToIgnore && it != pendingTargetUrl) {
+                                                // Ignore stale completion callback from an aborted previous page load
+                                            } else {
+                                                pendingTargetUrl = null
+                                                abortedUrlToIgnore = null
+                                                currentUrl = it
+                                                urlInput = it
+                                            }
                                         }
                                     }
                                     canGoForward = view?.canGoForward() == true

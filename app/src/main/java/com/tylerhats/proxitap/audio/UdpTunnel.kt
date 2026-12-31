@@ -30,6 +30,17 @@ internal fun parseNumericIp(ipOrKey: String): InetAddress? {
 internal fun addrBytesKey(addr: InetAddress): String =
     addr.address.joinToString("") { "%02x".format(it) }
 
+internal fun joinBounded(thread: Thread?, deadlineMs: Long) {
+    if (thread == null || thread === Thread.currentThread()) return
+    val remaining = deadlineMs - System.currentTimeMillis()
+    if (remaining <= 0L) return
+    try {
+        thread.join(remaining)
+    } catch (_: InterruptedException) {
+        Thread.currentThread().interrupt()
+    }
+}
+
 /**
  * Local loopback UDP bridge (`127.0.0.1:0` <-> peer WebRTC ICE port) running on dedicated
  * urgent-audio threads to avoid per-packet coroutine overhead or static port collisions.
@@ -55,85 +66,95 @@ class UdpProxy(
     private val pendingPackets = ConcurrentLinkedQueue<ByteArray>()
     private val txQueue = ArrayBlockingQueue<ByteArray>(48)
 
+    private val lifecycleLock = Any()
     private var rxThread: Thread? = null
     private var txThread: Thread? = null
 
     fun start(): Boolean {
-        if (isRunning) return true
-        val s = try {
-            DatagramSocket(null).apply {
-                reuseAddress = true
-                receiveBufferSize = 65536
-                sendBufferSize = 65536
-                bind(InetSocketAddress(localAddress, 0))
-            }
-        } catch (e: Exception) {
-            Log.e("UdpProxy", "Failed to bind ephemeral UDP Proxy socket", e)
-            return false
-        }
-
-        socket = s
-        localListenPort = s.localPort
-        isRunning = true
-        Log.d("UdpProxy", "Bound UDP Proxy on 127.0.0.1:$localListenPort, target=$localTargetPort")
-
-        rxThread = Thread({
-            try {
-                Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
-            } catch (_: Exception) {}
-            val buffer = ByteArray(65535)
-            val packet = DatagramPacket(buffer, buffer.size)
-            while (isRunning) {
-                try {
-                    packet.length = buffer.size
-                    s.receive(packet)
-                    val data = packet.data.copyOf(packet.length)
-                    onUdpDataReceived(data)
-                } catch (_: SocketException) {
-                    if (isRunning && !s.isClosed) Log.w("UdpProxy", "Socket closed/error on port $localListenPort")
-                    break
-                } catch (e: Exception) {
-                    if (isRunning) Log.e("UdpProxy", "Error receiving UDP on port $localListenPort", e)
+        synchronized(lifecycleLock) {
+            if (isRunning) return true
+            val s = try {
+                DatagramSocket(null).apply {
+                    reuseAddress = true
+                    receiveBufferSize = 65536
+                    sendBufferSize = 65536
+                    bind(InetSocketAddress(localAddress, 0))
                 }
+            } catch (e: Exception) {
+                Log.e("UdpProxy", "Failed to bind ephemeral UDP Proxy socket", e)
+                return false
             }
-        }, "ProxiTap-UdpProxyRx").apply { start() }
 
-        txThread = Thread({
-            try {
-                Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
-            } catch (_: Exception) {}
-            while (isRunning) {
+            socket = s
+            localListenPort = s.localPort
+            isRunning = true
+            Log.d("UdpProxy", "Bound UDP Proxy on 127.0.0.1:$localListenPort, target=$localTargetPort")
+
+            rxThread = Thread({
                 try {
-                    val data = txQueue.take()
-                    if (!isRunning || s.isClosed) break
-                    val target = localTargetPort
-                    if (target == null) {
-                        synchronized(pendingLock) {
-                            while (pendingPackets.size >= 16) pendingPackets.poll()
-                            pendingPackets.offer(data)
+                    Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
+                } catch (_: Exception) {}
+                val buffer = ByteArray(65535)
+                val packet = DatagramPacket(buffer, buffer.size)
+                while (isRunning) {
+                    try {
+                        packet.length = buffer.size
+                        s.receive(packet)
+                        val data = packet.data.copyOf(packet.length)
+                        onUdpDataReceived(data)
+                    } catch (_: SocketException) {
+                        if (isRunning && !s.isClosed) Log.w("UdpProxy", "Socket closed/error on port $localListenPort")
+                        break
+                    } catch (e: Exception) {
+                        if (isRunning) Log.e("UdpProxy", "Error receiving UDP on port $localListenPort", e)
+                    }
+                }
+            }, "ProxiTap-UdpProxyRx").apply { start() }
+
+            txThread = Thread({
+                try {
+                    Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
+                } catch (_: Exception) {}
+                val txPacket = DatagramPacket(EMPTY_PACKET, 0, localAddress, 0)
+                while (isRunning) {
+                    try {
+                        val data = txQueue.take()
+                        if (!isRunning || s.isClosed) break
+                        val target = localTargetPort
+                        if (target == null) {
+                            if (data.isNotEmpty()) {
+                                synchronized(pendingLock) {
+                                    while (pendingPackets.size >= 16) pendingPackets.poll()
+                                    pendingPackets.offer(data)
+                                }
+                            }
+                            continue
                         }
-                        continue
+                        txPacket.address = localAddress
+                        txPacket.port = target
+                        while (true) {
+                            val queued = synchronized(pendingLock) { pendingPackets.poll() } ?: break
+                            try {
+                                txPacket.setData(queued, 0, queued.size)
+                                s.send(txPacket)
+                            } catch (_: Exception) {}
+                        }
+                        if (data.isNotEmpty()) {
+                            txPacket.setData(data, 0, data.size)
+                            s.send(txPacket)
+                        }
+                    } catch (_: InterruptedException) {
+                        break
+                    } catch (_: SocketException) {
+                        if (!isRunning || s.isClosed) break
+                    } catch (e: Exception) {
+                        if (isRunning) Log.w("UdpProxy", "Error sending UDP to $localTargetPort: ${e.message}")
                     }
-                    while (true) {
-                        val queued = synchronized(pendingLock) { pendingPackets.poll() } ?: break
-                        try {
-                            s.send(DatagramPacket(queued, queued.size, localAddress, target))
-                        } catch (_: Exception) {}
-                    }
-                    if (data.isNotEmpty()) {
-                        s.send(DatagramPacket(data, data.size, localAddress, target))
-                    }
-                } catch (_: InterruptedException) {
-                    break
-                } catch (_: SocketException) {
-                    if (!isRunning || s.isClosed) break
-                } catch (e: Exception) {
-                    if (isRunning) Log.w("UdpProxy", "Error sending UDP to $localTargetPort: ${e.message}")
                 }
-            }
-        }, "ProxiTap-UdpProxyTx").apply { start() }
+            }, "ProxiTap-UdpProxyTx").apply { start() }
 
-        return true
+            return true
+        }
     }
 
     fun updateTargetPort(newTargetPort: Int?) {
@@ -141,7 +162,7 @@ class UdpProxy(
         if (newTargetPort != null && isRunning) {
             val hasPending = synchronized(pendingLock) { pendingPackets.isNotEmpty() }
             if (hasPending) {
-                offerTx(ByteArray(0))
+                offerTx(EMPTY_PACKET)
             }
         }
     }
@@ -172,15 +193,32 @@ class UdpProxy(
     }
 
     fun stop() {
-        isRunning = false
-        synchronized(pendingLock) { pendingPackets.clear() }
-        txQueue.clear()
-        try { socket?.close() } catch (_: Exception) {}
-        socket = null
-        rxThread?.interrupt()
-        txThread?.interrupt()
-        rxThread = null
-        txThread = null
+        stopAndAwait(500L)
+    }
+
+    fun stopAndAwait(timeoutMs: Long = 1000L) {
+        val rx: Thread?
+        val tx: Thread?
+        synchronized(lifecycleLock) {
+            isRunning = false
+            synchronized(pendingLock) { pendingPackets.clear() }
+            txQueue.clear()
+            try { socket?.close() } catch (_: Exception) {}
+            socket = null
+            rx = rxThread
+            tx = txThread
+            rxThread = null
+            txThread = null
+            rx?.interrupt()
+            tx?.interrupt()
+        }
+        val deadlineMs = System.currentTimeMillis() + timeoutMs.coerceAtLeast(0L)
+        joinBounded(rx, deadlineMs)
+        joinBounded(tx, deadlineMs)
+    }
+
+    private companion object {
+        val EMPTY_PACKET = ByteArray(0)
     }
 }
 
@@ -217,6 +255,7 @@ class DirectUdpAudioStreamer(
     private val peers = ConcurrentHashMap<String, PeerEndpoint>()
     private val suppressedAutoPinPeers = ConcurrentHashMap<String, Long>()
     private val txQueue = ArrayBlockingQueue<ByteArray>(8)
+    private val lifecycleLock = Any()
 
     private var rxThread: Thread? = null
     private var txThread: Thread? = null
@@ -385,154 +424,161 @@ class DirectUdpAudioStreamer(
     }
 
     fun start() {
-        if (isRunning) return
-        val s = try {
-            DatagramSocket(null).apply {
-                reuseAddress = true
-                receiveBufferSize = 65536
-                sendBufferSize = 65536
-                try {
-                    // DSCP EF (46 -> 0xB8) maps traffic onto Wi-Fi WMM Voice (AC_VO)
-                    trafficClass = 0xB8
-                } catch (_: Exception) {}
-                bind(InetSocketAddress(localPort))
+        synchronized(lifecycleLock) {
+            if (isRunning) return
+            val bindPort = this@DirectUdpAudioStreamer.localPort
+            val s = try {
+                DatagramSocket(null).apply {
+                    reuseAddress = true
+                    receiveBufferSize = 65536
+                    sendBufferSize = 65536
+                    try {
+                        // DSCP EF (46 -> 0xB8) maps traffic onto Wi-Fi WMM Voice (AC_VO)
+                        trafficClass = 0xB8
+                    } catch (_: Exception) {}
+                    bind(InetSocketAddress(bindPort))
+                }
+            } catch (e: Exception) {
+                Log.e("DirectUdpAudio", "Failed to bind UDP socket on port $bindPort", e)
+                return
             }
-        } catch (e: Exception) {
-            Log.e("DirectUdpAudio", "Failed to bind UDP socket on port $localPort", e)
-            return
-        }
 
-        socket = s
-        isRunning = true
-        boundNetwork?.let { net ->
-            try { net.bindSocket(s) } catch (_: Exception) {}
-        }
+            socket = s
+            isRunning = true
+            boundNetwork?.let { net ->
+                try { net.bindSocket(s) } catch (_: Exception) {}
+            }
 
-        rxThread = Thread({
-            try {
-                Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
-            } catch (_: Exception) {}
-            val buffer = ByteArray(4096)
-            val packet = DatagramPacket(buffer, buffer.size)
-            Log.d("DirectUdpAudio", "Listening on UDP port $localPort")
-
-            while (isRunning) {
+            rxThread = Thread({
                 try {
-                    packet.length = buffer.size
-                    s.receive(packet)
-                    if (packet.length < HEADER_BYTES) continue
+                    Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
+                } catch (_: Exception) {}
+                val buffer = ByteArray(4096)
+                val packet = DatagramPacket(buffer, buffer.size)
+                Log.d("DirectUdpAudio", "Listening on UDP port $bindPort (bound=${s.localPort})")
 
-                    val srcAddr = packet.address ?: continue
-                    val expectedToken = authToken
-                    val rxToken =
-                        ((buffer[0].toInt() and 0xFF) shl 24) or
-                            ((buffer[1].toInt() and 0xFF) shl 16) or
-                            ((buffer[2].toInt() and 0xFF) shl 8) or
-                            (buffer[3].toInt() and 0xFF)
-                    if (!tryPinOrAcceptIncomingPeer(srcAddr, expectedToken, rxToken)) {
-                        continue
-                    }
+                while (isRunning) {
+                    try {
+                        packet.length = buffer.size
+                        s.receive(packet)
+                        if (packet.length < HEADER_BYTES) continue
 
-                    val seqNum = ((buffer[4].toInt() and 0xFF) shl 8) or (buffer[5].toInt() and 0xFF)
-                    if (seqNum == KEEPALIVE_SEQ || packet.length == HEADER_BYTES) {
-                        continue
-                    }
+                        val srcAddr = packet.address ?: continue
+                        val expectedToken = authToken
+                        val rxToken =
+                            ((buffer[0].toInt() and 0xFF) shl 24) or
+                                ((buffer[1].toInt() and 0xFF) shl 16) or
+                                ((buffer[2].toInt() and 0xFF) shl 8) or
+                                (buffer[3].toInt() and 0xFF)
+                        if (!tryPinOrAcceptIncomingPeer(srcAddr, expectedToken, rxToken)) {
+                            continue
+                        }
 
-                    lossTracker.trackPacket(seqNum)
+                        val seqNum = ((buffer[4].toInt() and 0xFF) shl 8) or (buffer[5].toInt() and 0xFF)
+                        if (seqNum == KEEPALIVE_SEQ || packet.length == HEADER_BYTES) {
+                            continue
+                        }
 
-                    val now = System.currentTimeMillis()
-                    val prevTime = lastRxAudioTimeMs
-                    lastRxAudioTimeMs = now
+                        lossTracker.trackPacket(seqNum)
 
-                    val lostBefore: Int
-                    if (lastReceivedSeqNum == -1 || (now - prevTime) > 600L) {
-                        lastReceivedSeqNum = seqNum
-                        lostBefore = 0
-                    } else if (seqNum < 25 && lastReceivedSeqNum in 30 until (SEQ_MOD - 100)) {
-                        // Sender restarted from sequence 0; resync cleanly
-                        lastReceivedSeqNum = seqNum
-                        lostBefore = 0
-                    } else {
-                        val expectedNext = (lastReceivedSeqNum + 1) % SEQ_MOD
-                        var diff = seqNum - expectedNext
-                        if (diff < -(SEQ_MOD / 2)) diff += SEQ_MOD
-                        if (diff > (SEQ_MOD / 2)) diff -= SEQ_MOD
-                        if (diff < 0) {
-                            if (diff > -500) continue
+                        val now = System.currentTimeMillis()
+                        val prevTime = lastRxAudioTimeMs
+                        lastRxAudioTimeMs = now
+
+                        val lostBefore: Int
+                        if (lastReceivedSeqNum == -1 || (now - prevTime) > 600L) {
+                            lastReceivedSeqNum = seqNum
+                            lostBefore = 0
+                        } else if (seqNum < 25 && lastReceivedSeqNum in 30 until (SEQ_MOD - 100)) {
+                            // Sender restarted from sequence 0; resync cleanly
                             lastReceivedSeqNum = seqNum
                             lostBefore = 0
                         } else {
-                            lostBefore = diff.coerceIn(0, 5)
-                            lastReceivedSeqNum = seqNum
+                            val expectedNext = (lastReceivedSeqNum + 1) % SEQ_MOD
+                            var diff = seqNum - expectedNext
+                            if (diff < -(SEQ_MOD / 2)) diff += SEQ_MOD
+                            if (diff > (SEQ_MOD / 2)) diff -= SEQ_MOD
+                            if (diff < 0) {
+                                if (diff > -500) continue
+                                lastReceivedSeqNum = seqNum
+                                lostBefore = 0
+                            } else {
+                                lostBefore = diff.coerceIn(0, 5)
+                                lastReceivedSeqNum = seqNum
+                            }
                         }
-                    }
 
-                    val rawAudio = ByteArray(packet.length - HEADER_BYTES)
-                    System.arraycopy(buffer, HEADER_BYTES, rawAudio, 0, rawAudio.size)
-                    onAudioFrameReceived(rawAudio, lostBefore)
-                } catch (_: SocketException) {
-                    if (!isRunning || s.isClosed) break
-                } catch (e: Exception) {
-                    if (isRunning) Log.e("DirectUdpAudio", "Error in UDP receiver: ${e.message}")
+                        val rawAudio = ByteArray(packet.length - HEADER_BYTES)
+                        System.arraycopy(buffer, HEADER_BYTES, rawAudio, 0, rawAudio.size)
+                        onAudioFrameReceived(rawAudio, lostBefore)
+                    } catch (_: SocketException) {
+                        if (!isRunning || s.isClosed) break
+                    } catch (e: Exception) {
+                        if (isRunning) Log.e("DirectUdpAudio", "Error in UDP receiver: ${e.message}")
+                    }
                 }
-            }
-        }, "ProxiTap-MediaUdpRx").apply { start() }
+            }, "ProxiTap-MediaUdpRx").apply { start() }
 
-        txThread = Thread({
-            try {
-                Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
-            } catch (_: Exception) {}
-            var packetBuf = ByteArray(2048)
-            while (isRunning) {
+            txThread = Thread({
                 try {
-                    val data = txQueue.take()
-                    if (!isRunning || s.isClosed) break
-                    if (peers.isEmpty()) continue
+                    Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
+                } catch (_: Exception) {}
+                var packetBuf = ByteArray(2048)
+                val txPacket = DatagramPacket(packetBuf, 0)
+                while (isRunning) {
+                    try {
+                        val data = txQueue.take()
+                        if (!isRunning || s.isClosed) break
+                        if (peers.isEmpty()) continue
 
-                    val totalLen = data.size + HEADER_BYTES
-                    if (packetBuf.size < totalLen) {
-                        packetBuf = ByteArray(totalLen)
+                        val totalLen = data.size + HEADER_BYTES
+                        if (packetBuf.size < totalLen) {
+                            packetBuf = ByteArray(totalLen)
+                        }
+
+                        val token = authToken
+                        val seq = sendSeqNum
+                        sendSeqNum = (sendSeqNum + 1) % SEQ_MOD
+
+                        packetBuf[0] = ((token ushr 24) and 0xFF).toByte()
+                        packetBuf[1] = ((token ushr 16) and 0xFF).toByte()
+                        packetBuf[2] = ((token ushr 8) and 0xFF).toByte()
+                        packetBuf[3] = (token and 0xFF).toByte()
+                        packetBuf[4] = ((seq ushr 8) and 0xFF).toByte()
+                        packetBuf[5] = (seq and 0xFF).toByte()
+                        System.arraycopy(data, 0, packetBuf, HEADER_BYTES, data.size)
+
+                        txPacket.setData(packetBuf, 0, totalLen)
+                        txPacket.port = remotePort
+                        for (endpoint in peers.values) {
+                            try {
+                                txPacket.address = endpoint.address
+                                s.send(txPacket)
+                            } catch (_: Exception) {}
+                        }
+                    } catch (_: InterruptedException) {
+                        break
+                    } catch (_: SocketException) {
+                        if (!isRunning || s.isClosed) break
+                    } catch (e: Exception) {
+                        if (isRunning) Log.w("DirectUdpAudio", "Error sending UDP audio frame: ${e.message}")
                     }
+                }
+            }, "ProxiTap-MediaUdpTx").apply { start() }
 
-                    val token = authToken
-                    val seq = sendSeqNum
-                    sendSeqNum = (sendSeqNum + 1) % SEQ_MOD
-
-                    packetBuf[0] = ((token ushr 24) and 0xFF).toByte()
-                    packetBuf[1] = ((token ushr 16) and 0xFF).toByte()
-                    packetBuf[2] = ((token ushr 8) and 0xFF).toByte()
-                    packetBuf[3] = (token and 0xFF).toByte()
-                    packetBuf[4] = ((seq ushr 8) and 0xFF).toByte()
-                    packetBuf[5] = (seq and 0xFF).toByte()
-                    System.arraycopy(data, 0, packetBuf, HEADER_BYTES, data.size)
-
+            keepAliveThread = Thread({
+                while (isRunning) {
                     for (endpoint in peers.values) {
-                        try {
-                            s.send(DatagramPacket(packetBuf, totalLen, endpoint.address, remotePort))
-                        } catch (_: Exception) {}
+                        sendKeepAliveTo(endpoint.address)
                     }
-                } catch (_: InterruptedException) {
-                    break
-                } catch (_: SocketException) {
-                    if (!isRunning || s.isClosed) break
-                } catch (e: Exception) {
-                    if (isRunning) Log.w("DirectUdpAudio", "Error sending UDP audio frame: ${e.message}")
+                    try {
+                        Thread.sleep(300L)
+                    } catch (_: InterruptedException) {
+                        break
+                    }
                 }
-            }
-        }, "ProxiTap-MediaUdpTx").apply { start() }
-
-        keepAliveThread = Thread({
-            while (isRunning) {
-                for (endpoint in peers.values) {
-                    sendKeepAliveTo(endpoint.address)
-                }
-                try {
-                    Thread.sleep(300L)
-                } catch (_: InterruptedException) {
-                    break
-                }
-            }
-        }, "ProxiTap-MediaUdpKA").apply { start() }
+            }, "ProxiTap-MediaUdpKA").apply { start() }
+        }
     }
 
     fun sendAudio(data: ByteArray) {
@@ -544,21 +590,37 @@ class DirectUdpAudioStreamer(
     }
 
     fun stop() {
-        isRunning = false
-        peers.clear()
-        suppressedAutoPinPeers.clear()
-        txQueue.clear()
-        lastReceivedSeqNum = -1
-        lastRxAudioTimeMs = 0L
-        lossTracker.reset()
-        try { socket?.close() } catch (_: Exception) {}
-        socket = null
-        rxThread?.interrupt()
-        txThread?.interrupt()
-        keepAliveThread?.interrupt()
-        rxThread = null
-        txThread = null
-        keepAliveThread = null
+        stopAndAwait(500L)
+    }
+
+    fun stopAndAwait(timeoutMs: Long = 1000L) {
+        val rx: Thread?
+        val tx: Thread?
+        val ka: Thread?
+        synchronized(lifecycleLock) {
+            isRunning = false
+            peers.clear()
+            suppressedAutoPinPeers.clear()
+            txQueue.clear()
+            lastReceivedSeqNum = -1
+            lastRxAudioTimeMs = 0L
+            lossTracker.reset()
+            try { socket?.close() } catch (_: Exception) {}
+            socket = null
+            rx = rxThread
+            tx = txThread
+            ka = keepAliveThread
+            rxThread = null
+            txThread = null
+            keepAliveThread = null
+            rx?.interrupt()
+            tx?.interrupt()
+            ka?.interrupt()
+        }
+        val deadlineMs = System.currentTimeMillis() + timeoutMs.coerceAtLeast(0L)
+        joinBounded(rx, deadlineMs)
+        joinBounded(tx, deadlineMs)
+        joinBounded(ka, deadlineMs)
     }
 
     companion object {
@@ -607,6 +669,7 @@ class WebRtcUdpRelay(
     @Volatile
     private var lastRxTimeMs = 0L
 
+    private val lifecycleLock = Any()
     private val suppressedAutoPinPeers = ConcurrentHashMap<String, Long>()
     private val txQueue = ArrayBlockingQueue<ByteArray>(48)
     private var rxThread: Thread? = null
@@ -734,109 +797,116 @@ class WebRtcUdpRelay(
     }
 
     fun start() {
-        if (isRunning) return
-        val s = try {
-            DatagramSocket(null).apply {
-                reuseAddress = true
-                receiveBufferSize = 65536
-                sendBufferSize = 65536
+        synchronized(lifecycleLock) {
+            if (isRunning) return
+            val bindPort = this@WebRtcUdpRelay.localPort
+            val s = try {
+                DatagramSocket(null).apply {
+                    reuseAddress = true
+                    receiveBufferSize = 65536
+                    sendBufferSize = 65536
+                    try {
+                        trafficClass = 0xB8 // DSCP EF (AC_VO)
+                    } catch (_: Exception) {}
+                    bind(InetSocketAddress(bindPort))
+                }
+            } catch (e: Exception) {
+                Log.e("WebRtcUdpRelay", "Failed to bind WebRTC UDP relay on port $bindPort", e)
+                return
+            }
+
+            socket = s
+            isRunning = true
+            boundNetwork?.let { net ->
+                try { net.bindSocket(s) } catch (_: Exception) {}
+            }
+
+            rxThread = Thread({
                 try {
-                    trafficClass = 0xB8 // DSCP EF (AC_VO)
+                    Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
                 } catch (_: Exception) {}
-                bind(InetSocketAddress(localPort))
-            }
-        } catch (e: Exception) {
-            Log.e("WebRtcUdpRelay", "Failed to bind WebRTC UDP relay on port $localPort", e)
-            return
-        }
+                val buffer = ByteArray(65535)
+                val packet = DatagramPacket(buffer, buffer.size)
 
-        socket = s
-        isRunning = true
-        boundNetwork?.let { net ->
-            try { net.bindSocket(s) } catch (_: Exception) {}
-        }
+                while (isRunning) {
+                    try {
+                        packet.length = buffer.size
+                        s.receive(packet)
+                        if (packet.length < 4) continue
 
-        rxThread = Thread({
-            try {
-                Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
-            } catch (_: Exception) {}
-            val buffer = ByteArray(65535)
-            val packet = DatagramPacket(buffer, buffer.size)
+                        val srcAddr = packet.address ?: continue
+                        val expectedToken = authToken
+                        val rxToken =
+                            ((buffer[0].toInt() and 0xFF) shl 24) or
+                                ((buffer[1].toInt() and 0xFF) shl 16) or
+                                ((buffer[2].toInt() and 0xFF) shl 8) or
+                                (buffer[3].toInt() and 0xFF)
+                        if (!tryAcceptIncomingPeer(srcAddr, expectedToken, rxToken)) {
+                            continue
+                        }
 
-            while (isRunning) {
-                try {
-                    packet.length = buffer.size
-                    s.receive(packet)
-                    if (packet.length < 4) continue
+                        udpConfirmed = true
+                        lastRxTimeMs = System.currentTimeMillis()
 
-                    val srcAddr = packet.address ?: continue
-                    val expectedToken = authToken
-                    val rxToken =
-                        ((buffer[0].toInt() and 0xFF) shl 24) or
-                            ((buffer[1].toInt() and 0xFF) shl 16) or
-                            ((buffer[2].toInt() and 0xFF) shl 8) or
-                            (buffer[3].toInt() and 0xFF)
-                    if (!tryAcceptIncomingPeer(srcAddr, expectedToken, rxToken)) {
-                        continue
+                        if (packet.length == 4) continue // keepalive
+
+                        val payload = ByteArray(packet.length - 4)
+                        System.arraycopy(buffer, 4, payload, 0, payload.size)
+                        onPacketReceived(payload)
+                    } catch (_: SocketException) {
+                        if (!isRunning || s.isClosed) break
+                    } catch (e: Exception) {
+                        if (isRunning) Log.w("WebRtcUdpRelay", "RX error: ${e.message}")
                     }
-
-                    udpConfirmed = true
-                    lastRxTimeMs = System.currentTimeMillis()
-
-                    if (packet.length == 4) continue // keepalive
-
-                    val payload = ByteArray(packet.length - 4)
-                    System.arraycopy(buffer, 4, payload, 0, payload.size)
-                    onPacketReceived(payload)
-                } catch (_: SocketException) {
-                    if (!isRunning || s.isClosed) break
-                } catch (e: Exception) {
-                    if (isRunning) Log.w("WebRtcUdpRelay", "RX error: ${e.message}")
                 }
-            }
-        }, "ProxiTap-RtcUdpRx").apply { start() }
+            }, "ProxiTap-RtcUdpRx").apply { start() }
 
-        txThread = Thread({
-            try {
-                Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
-            } catch (_: Exception) {}
-            var outBuf = ByteArray(2048)
-            while (isRunning) {
+            txThread = Thread({
                 try {
-                    val payload = txQueue.take()
-                    if (!isRunning || s.isClosed) break
-                    val target = targetAddress ?: continue
-                    val totalLen = payload.size + 4
-                    if (outBuf.size < totalLen) {
-                        outBuf = ByteArray(totalLen)
+                    Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
+                } catch (_: Exception) {}
+                var outBuf = ByteArray(2048)
+                val txPacket = DatagramPacket(outBuf, 0)
+                while (isRunning) {
+                    try {
+                        val payload = txQueue.take()
+                        if (!isRunning || s.isClosed) break
+                        val target = targetAddress ?: continue
+                        val totalLen = payload.size + 4
+                        if (outBuf.size < totalLen) {
+                            outBuf = ByteArray(totalLen)
+                        }
+                        val token = authToken
+                        outBuf[0] = ((token ushr 24) and 0xFF).toByte()
+                        outBuf[1] = ((token ushr 16) and 0xFF).toByte()
+                        outBuf[2] = ((token ushr 8) and 0xFF).toByte()
+                        outBuf[3] = (token and 0xFF).toByte()
+                        System.arraycopy(payload, 0, outBuf, 4, payload.size)
+                        txPacket.setData(outBuf, 0, totalLen)
+                        txPacket.address = target
+                        txPacket.port = remotePort
+                        s.send(txPacket)
+                    } catch (_: InterruptedException) {
+                        break
+                    } catch (_: SocketException) {
+                        if (!isRunning || s.isClosed) break
+                    } catch (e: Exception) {
+                        if (isRunning) Log.w("WebRtcUdpRelay", "TX error: ${e.message}")
                     }
-                    val token = authToken
-                    outBuf[0] = ((token ushr 24) and 0xFF).toByte()
-                    outBuf[1] = ((token ushr 16) and 0xFF).toByte()
-                    outBuf[2] = ((token ushr 8) and 0xFF).toByte()
-                    outBuf[3] = (token and 0xFF).toByte()
-                    System.arraycopy(payload, 0, outBuf, 4, payload.size)
-                    s.send(DatagramPacket(outBuf, totalLen, target, remotePort))
-                } catch (_: InterruptedException) {
-                    break
-                } catch (_: SocketException) {
-                    if (!isRunning || s.isClosed) break
-                } catch (e: Exception) {
-                    if (isRunning) Log.w("WebRtcUdpRelay", "TX error: ${e.message}")
                 }
-            }
-        }, "ProxiTap-RtcUdpTx").apply { start() }
+            }, "ProxiTap-RtcUdpTx").apply { start() }
 
-        keepAliveThread = Thread({
-            while (isRunning) {
-                sendKeepAlive()
-                try {
-                    Thread.sleep(300L)
-                } catch (_: InterruptedException) {
-                    break
+            keepAliveThread = Thread({
+                while (isRunning) {
+                    sendKeepAlive()
+                    try {
+                        Thread.sleep(300L)
+                    } catch (_: InterruptedException) {
+                        break
+                    }
                 }
-            }
-        }, "ProxiTap-RtcUdpKA").apply { start() }
+            }, "ProxiTap-RtcUdpKA").apply { start() }
+        }
     }
 
     fun sendPacket(payload: ByteArray) {
@@ -848,17 +918,33 @@ class WebRtcUdpRelay(
     }
 
     fun stop() {
-        isRunning = false
-        suppressedAutoPinPeers.clear()
-        clearPeerState()
-        try { socket?.close() } catch (_: Exception) {}
-        socket = null
-        rxThread?.interrupt()
-        txThread?.interrupt()
-        keepAliveThread?.interrupt()
-        rxThread = null
-        txThread = null
-        keepAliveThread = null
+        stopAndAwait(500L)
+    }
+
+    fun stopAndAwait(timeoutMs: Long = 1000L) {
+        val rx: Thread?
+        val tx: Thread?
+        val ka: Thread?
+        synchronized(lifecycleLock) {
+            isRunning = false
+            suppressedAutoPinPeers.clear()
+            clearPeerState()
+            try { socket?.close() } catch (_: Exception) {}
+            socket = null
+            rx = rxThread
+            tx = txThread
+            ka = keepAliveThread
+            rxThread = null
+            txThread = null
+            keepAliveThread = null
+            rx?.interrupt()
+            tx?.interrupt()
+            ka?.interrupt()
+        }
+        val deadlineMs = System.currentTimeMillis() + timeoutMs.coerceAtLeast(0L)
+        joinBounded(rx, deadlineMs)
+        joinBounded(tx, deadlineMs)
+        joinBounded(ka, deadlineMs)
     }
 }
 

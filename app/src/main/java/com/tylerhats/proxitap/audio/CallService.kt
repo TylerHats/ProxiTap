@@ -43,9 +43,11 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import org.webrtc.PeerConnection
+import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
@@ -69,6 +71,12 @@ class CallService : Service(), SharedPreferences.OnSharedPreferenceChangeListene
 
     private val binder = LocalBinder()
     private val serviceScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    private val teardownScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    private val teardownMutex = Mutex()
+    @Volatile
+    private var activeTeardownJob: Job? = null
+    @Volatile
+    private var activeInitJob: Job? = null
     @Volatile
     private var callScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -77,15 +85,25 @@ class CallService : Service(), SharedPreferences.OnSharedPreferenceChangeListene
     private var myPeerId = UUID.randomUUID().toString()
     private val endCallLock = Any()
     private val callLifecycleGen = AtomicLong(0)
+    private val sessionEpoch = AtomicLong(0)
+    private val nextStartEpoch = AtomicLong(1)
+    @Volatile
+    private var minAcceptedStartEpoch = 1L
     @Volatile
     private var isEndingCall = false
     @Volatile
+    private var isInitializingCall = false
+    @Volatile
     private var isCallInitialized = false
+    @Volatile
+    private var webRtcNeedsReset = false
     @Volatile
     private var initDeferred = CompletableDeferred<Unit>()
     private var callStartTime = 0L
     private var currentDynamicBitrate = 64000
     private var statsPollerJob: Job? = null
+
+    fun allocateStartEpoch(): Long = nextStartEpoch.getAndIncrement()
 
     // Core Dependencies
     lateinit var webRtcClient: WebRtcClient
@@ -118,6 +136,7 @@ class CallService : Service(), SharedPreferences.OnSharedPreferenceChangeListene
     private val smoothedPings = ConcurrentHashMap<String, Double>()
     private val smoothedLosses = ConcurrentHashMap<String, Float>()
     private val hostPeerIps = ConcurrentHashMap<String, String>()
+    private val peerMediaLosses = ConcurrentHashMap<String, Float>()
     private var successiveExcellentReadings = 0
 
     private val _isMuted = MutableStateFlow(false)
@@ -375,7 +394,7 @@ class CallService : Service(), SharedPreferences.OnSharedPreferenceChangeListene
         audioManagerCompat = AudioManagerCompat(
             context = this,
             onDevicesSelected = { _, inputDev, outputDev ->
-                if (::webRtcClient.isInitialized) {
+                if (::webRtcClient.isInitialized && !webRtcNeedsReset) {
                     webRtcClient.setPreferredInputDevice(inputDev)
                 }
                 mediaStreamer?.setPreferredDevices(inputDev, outputDev)
@@ -450,127 +469,215 @@ class CallService : Service(), SharedPreferences.OnSharedPreferenceChangeListene
         mediaData: Intent? = null,
         requiresProjection: Boolean = false
     ) {
-        if (isCallInitialized) {
-            Log.d("CallService", "initializeCall skipped: already initialized for current call")
-            return
-        }
-        callLifecycleGen.incrementAndGet()
-        isCallInitialized = true
-        isMediaLobby = mediaLobby
-        isBidirectional = bidirectional
-        isGroupVoice = groupVoice
-        if (callStartTime == 0L) {
-            callStartTime = System.currentTimeMillis()
-        }
+        val myEpoch: Long
+        val prevTeardown: Job?
+        val targetInitDeferred: CompletableDeferred<Unit>
+        val activeScope: CoroutineScope
 
-        acquireCallLocks()
-
-        val prefs = getSharedPreferences("ProxiTapSettings", Context.MODE_PRIVATE)
-        currentDynamicBitrate = prefs.getInt("opus_bitrate", 64000).coerceAtLeast(8000)
-        val useBluetoothMic = prefs.getBoolean("bluetooth_mic", true)
-
-        val isVoiceMode = !isMediaLobby || isGroupVoice
-        // Do NOT steal AudioFocus from the host device's YouTube/TikTok/Spotify while capturing system audio
-        val shouldRequestFocus = isVoiceMode || !requiresProjection
-
-        if (isVoiceMode) {
-            hardwarePttManager?.start()
-        } else {
-            hardwarePttManager?.stop()
-        }
-
-        // Launch single Group Voice / fallback outgoing WS loops for this call lifecycle
-        callScope.launch {
-            for (audioData in outgoingAudioChannel) {
-                if (!isActive) break
-                if (isHostSignaling) {
-                    signalingServer?.broadcastAudioData(audioData)
-                }
+        synchronized(endCallLock) {
+            if (isCallInitialized || isInitializingCall) {
+                Log.d("CallService", "initializeCall skipped: already initialized or initializing for current call")
+                return
+            }
+            isInitializingCall = true
+            callLifecycleGen.incrementAndGet()
+            myEpoch = sessionEpoch.get()
+            prevTeardown = activeTeardownJob
+            targetInitDeferred = initDeferred
+            activeScope = callScope
+            isMediaLobby = mediaLobby
+            isBidirectional = bidirectional
+            isGroupVoice = groupVoice
+            if (callStartTime == 0L) {
+                callStartTime = System.currentTimeMillis()
             }
         }
-        callScope.launch {
-            for (rtcPacket in outgoingRtcWsChannel) {
-                if (!isActive) break
-                if (isHostSignaling) {
-                    signalingServer?.broadcastAudioData(rtcPacket)
+
+        val initJob = activeScope.launch {
+            try {
+                prevTeardown?.join()
+                if (!isActive || sessionEpoch.get() != myEpoch) {
+                    return@launch
+                }
+
+                acquireCallLocks()
+
+                val prefs = getSharedPreferences("ProxiTapSettings", Context.MODE_PRIVATE)
+                currentDynamicBitrate = prefs.getInt("opus_bitrate", 64000).coerceAtLeast(8000)
+                val useBluetoothMic = prefs.getBoolean("bluetooth_mic", true)
+
+                val isVoiceMode = !mediaLobby || groupVoice
+                // Do NOT steal AudioFocus from the host device's YouTube/TikTok/Spotify while capturing system audio
+                val shouldRequestFocus = isVoiceMode || !requiresProjection
+
+                if (isVoiceMode) {
+                    hardwarePttManager?.start()
                 } else {
-                    signalingClient?.sendAudioData(rtcPacket)
+                    hardwarePttManager?.stop()
                 }
-            }
-        }
 
-        if (!isMediaLobby) {
-            // 1:1 Direct Voice (WebRTC) — do NOT instantiate MediaStreamer (avoids dual Voice Communication tracks)
-            if (!::webRtcClient.isInitialized || !webRtcClient.hasWebRtcInitialized()) {
-                webRtcClient = createFreshWebRtcClient()
-                try {
-                    webRtcClient.initWebRtcAndTracks()
-                } catch (e: Exception) {
-                    Log.e("CallService", "Error initializing WebRTC", e)
-                    showToast("Audio engine init error: ${e.message}")
-                }
-            }
-            webRtcClient.startAudioLevelMonitoring { speaking ->
-                _isSpeaking.value = speaking
-            }
-        } else {
-            // Media Sharing or Group Voice
-            val streamer = MediaStreamer(this)
-            mediaStreamer = streamer
-            val isMono = isGroupVoice
-            val rate = prefs.getInt("group_sample_rate", 16000)
-            val sampleRate = if (isGroupVoice) rate else 48000
-
-            val needsLocalPlayback = isGroupVoice || isBidirectional || !requiresProjection
-            if (needsLocalPlayback) {
-                streamer.startPlayback(
-                    isMono = isMono,
-                    sampleRate = sampleRate,
-                    enableMixer = isGroupVoice
-                )
-            }
-
-            if (!isGroupVoice && mediaResult != 0 && mediaData != null) {
-                val projectionManager =
-                    getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-                val projection = projectionManager.getMediaProjection(mediaResult, mediaData)
-                if (projection != null) {
-                    streamer.startCapture(
-                        projection = projection,
-                        enableSilenceSuppression = true,
-                        onCaptureBlockedHint = {
-                            showToast(
-                                "No app audio detected. DRM/blocked apps like TikTok block capture — open it inside ProxiTap's Web Player instead.",
-                                Toast.LENGTH_LONG
-                            )
-                        }
-                    ) { audioData ->
-                        directUdpStreamer?.sendAudio(audioData)
-                    }
-                }
-            } else if (isGroupVoice) {
-                streamer.startMicrophoneCapture(sampleRate = sampleRate) { audioData ->
-                    if (!_isMuted.value) {
-                        val tagged = tagGroupAudio(audioData)
+                // Launch single Group Voice / fallback outgoing WS loops for this call lifecycle
+                activeScope.launch {
+                    for (audioData in outgoingAudioChannel) {
+                        if (!isActive) break
                         if (isHostSignaling) {
-                            outgoingAudioChannel.trySend(tagged)
-                        } else {
-                            signalingClient?.sendAudioData(tagged)
+                            signalingServer?.broadcastAudioData(audioData)
                         }
                     }
                 }
+                activeScope.launch {
+                    for (rtcPacket in outgoingRtcWsChannel) {
+                        if (!isActive) break
+                        if (isHostSignaling) {
+                            signalingServer?.broadcastAudioData(rtcPacket)
+                        } else {
+                            signalingClient?.sendAudioData(rtcPacket)
+                        }
+                    }
+                }
+
+                if (!mediaLobby) {
+                    // 1:1 Direct Voice (WebRTC) — do NOT instantiate MediaStreamer (avoids dual Voice Communication tracks)
+                    val freshRtc = if (webRtcNeedsReset || !::webRtcClient.isInitialized || !webRtcClient.hasWebRtcInitialized()) {
+                        createFreshWebRtcClient()
+                    } else {
+                        null
+                    }
+                    val rtc = synchronized(endCallLock) {
+                        if (sessionEpoch.get() != myEpoch) {
+                            null
+                        } else {
+                            if (freshRtc != null) {
+                                webRtcClient = freshRtc
+                                webRtcNeedsReset = false
+                            }
+                            webRtcClient
+                        }
+                    } ?: return@launch
+                    if (!rtc.hasWebRtcInitialized()) {
+                        try {
+                            rtc.initWebRtcAndTracks()
+                        } catch (e: Exception) {
+                            Log.e("CallService", "Error initializing WebRTC", e)
+                            showToast("Audio engine init error: ${e.message}")
+                        }
+                    }
+                    rtc.startAudioLevelMonitoring { speaking ->
+                        _isSpeaking.value = speaking
+                    }
+                } else {
+                    // Media Sharing or Group Voice
+                    val streamer = MediaStreamer(this@CallService)
+                    val attached = synchronized(endCallLock) {
+                        if (sessionEpoch.get() != myEpoch) {
+                            false
+                        } else {
+                            mediaStreamer = streamer
+                            true
+                        }
+                    }
+                    if (!attached) {
+                        streamer.stopAndAwait(500L)
+                        return@launch
+                    }
+                    val isMono = groupVoice
+                    val rate = prefs.getInt("group_sample_rate", 16000)
+                    val sampleRate = if (groupVoice) rate else 48000
+
+                    val needsLocalPlayback = groupVoice || bidirectional || !requiresProjection
+                    if (needsLocalPlayback) {
+                        streamer.startPlayback(
+                            isMono = isMono,
+                            sampleRate = sampleRate,
+                            enableMixer = groupVoice
+                        )
+                    }
+
+                    if (!groupVoice && mediaResult != 0 && mediaData != null) {
+                        val projectionManager =
+                            getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                        val projection = projectionManager.getMediaProjection(mediaResult, mediaData)
+                        if (projection != null) {
+                            streamer.startCapture(
+                                projection = projection,
+                                enableSilenceSuppression = true,
+                                onCaptureBlockedHint = {
+                                    showToast(
+                                        "No app audio detected. DRM/blocked apps like TikTok block capture — open it inside ProxiTap's Web Player instead.",
+                                        Toast.LENGTH_LONG
+                                    )
+                                },
+                                onProjectionStopped = {
+                                    Log.w("CallService", "MediaProjection stopped by system/user")
+                                    if (sessionEpoch.get() == myEpoch && isCallInitialized && !isEndingCall && isMediaLobby && !isGroupVoice) {
+                                        showToast("Screen audio capture stopped")
+                                        if (!isBidirectional) {
+                                            mainHandler.post {
+                                                if (sessionEpoch.get() == myEpoch && isCallInitialized && !isEndingCall) {
+                                                    endCall()
+                                                    sendBroadcast(Intent("com.tylerhats.proxitap.CALL_ENDED").setPackage(packageName))
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            ) { audioData ->
+                                directUdpStreamer?.sendAudio(audioData)
+                            }
+                        }
+                    } else if (groupVoice) {
+                        streamer.startMicrophoneCapture(sampleRate = sampleRate) { audioData ->
+                            if (!_isMuted.value) {
+                                val tagged = tagGroupAudio(audioData)
+                                if (isHostSignaling) {
+                                    outgoingAudioChannel.trySend(tagged)
+                                } else {
+                                    signalingClient?.sendAudioData(tagged)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (!isActive || sessionEpoch.get() != myEpoch) {
+                    return@launch
+                }
+
+                // Start audio routing once engines are ready so preferred devices apply immediately without duplicate switch
+                audioManagerCompat.startCallMode(
+                    voiceMode = isVoiceMode,
+                    useBtMic = useBluetoothMic,
+                    requestFocus = shouldRequestFocus
+                )
+
+                val completed = synchronized(endCallLock) {
+                    if (sessionEpoch.get() != myEpoch) {
+                        false
+                    } else {
+                        isCallInitialized = true
+                        isInitializingCall = false
+                        true
+                    }
+                }
+                if (!completed) return@launch
+                startStatsPoller()
+                targetInitDeferred.complete(Unit)
+            } finally {
+                synchronized(endCallLock) {
+                    if (sessionEpoch.get() == myEpoch) {
+                        isInitializingCall = false
+                    }
+                }
+                if (!targetInitDeferred.isCompleted) {
+                    targetInitDeferred.complete(Unit)
+                }
             }
         }
-
-        // Start audio routing once engines are ready so preferred devices apply immediately without duplicate switch
-        audioManagerCompat.startCallMode(
-            voiceMode = isVoiceMode,
-            useBtMic = useBluetoothMic,
-            requestFocus = shouldRequestFocus
-        )
-
-        startStatsPoller()
-        initDeferred.complete(Unit)
+        synchronized(endCallLock) {
+            if (sessionEpoch.get() == myEpoch) {
+                activeInitJob = initJob
+            }
+        }
     }
 
     private fun startStatsPoller() {
@@ -598,6 +705,10 @@ class CallService : Service(), SharedPreferences.OnSharedPreferenceChangeListene
                     !isMediaLobby -> "WebRTC (Signaling Relay)"
                     else -> "WebSocket Group Mixer"
                 }
+                if (isMediaLobby && !isGroupVoice && isHostSignaling && peerMediaLosses.isNotEmpty()) {
+                    val avgLoss = peerMediaLosses.values.average().toFloat()
+                    stats["Link Loss"] = String.format(Locale.US, "%.1f%%", avgLoss)
+                }
 
                 _connectionStats.value = stats
 
@@ -614,6 +725,14 @@ class CallService : Service(), SharedPreferences.OnSharedPreferenceChangeListene
                         }
                     } else {
                         signalingClient?.sendMessage(pingMsg)
+                        if (isMediaLobby && !isGroupVoice) {
+                            val rxLoss = directUdpStreamer?.lossTracker?.getLossRate() ?: 0f
+                            val mediaStatsMsg = JSONObject().apply {
+                                put("type", "MEDIA_STATS")
+                                put("lossRate", rxLoss.toDouble())
+                            }
+                            signalingClient?.sendMessage(mediaStatsMsg)
+                        }
                     }
 
                     val currentRawParts = _rawParticipants.value
@@ -625,7 +744,13 @@ class CallService : Service(), SharedPreferences.OnSharedPreferenceChangeListene
                             val ping = peerPings[p.id]
 
                             if (isMediaLobby && !isGroupVoice) {
-                                val lossRate = directUdpStreamer?.lossTracker?.getLossRate() ?: 0f
+                                val localRxLoss = directUdpStreamer?.lossTracker?.getLossRate() ?: 0f
+                                val remoteRxLoss = if (isHostSignaling) peerMediaLosses[p.id] else null
+                                val lossRate = when {
+                                    isHostSignaling && !isBidirectional -> remoteRxLoss ?: 0f
+                                    remoteRxLoss != null -> maxOf(localRxLoss, remoteRxLoss)
+                                    else -> localRxLoss
+                                }
                                 newQualities[p.id] = PeerQuality(
                                     peerId = p.id,
                                     deviceName = p.name,
@@ -748,14 +873,34 @@ class CallService : Service(), SharedPreferences.OnSharedPreferenceChangeListene
         val isBidi = intent?.getBooleanExtra("isBidirectional", false) ?: false
         val isGrp = intent?.getBooleanExtra("isGroupVoice", false) ?: false
         val requiresProjection = intent?.getBooleanExtra("requiresProjection", false) ?: false
+        val intentEpoch = intent?.getLongExtra("start_epoch", -1L) ?: -1L
 
-        // Keep track of callStartTime before notification creation so chronometer is accurate
-        if (callStartTime == 0L) {
-            callStartTime = System.currentTimeMillis()
+        val (isCancelledStart, notif) = synchronized(endCallLock) {
+            if (intentEpoch != -1L && intentEpoch < minAcceptedStartEpoch) {
+                true to createNotification()
+            } else {
+                // Keep track of callStartTime before notification creation so chronometer is accurate
+                if (callStartTime == 0L) {
+                    callStartTime = System.currentTimeMillis()
+                }
+                isMediaLobby = isMedia
+                isBidirectional = isBidi
+                isGroupVoice = isGrp
+                false to createNotification()
+            }
         }
-        isMediaLobby = isMedia
-        isBidirectional = isBidi
-        isGroupVoice = isGrp
+
+        if (isCancelledStart) {
+            Log.d("CallService", "Ignoring cancelled ghost start (epoch=$intentEpoch < $minAcceptedStartEpoch)")
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(1, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
+            } else {
+                startForeground(1, notif)
+            }
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+            return START_NOT_STICKY
+        }
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val fgsType = when {
@@ -773,12 +918,15 @@ class CallService : Service(), SharedPreferences.OnSharedPreferenceChangeListene
                     ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE or
                         ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
             }
-            startForeground(1, createNotification(), fgsType)
+            startForeground(1, notif, fgsType)
         } else {
-            startForeground(1, createNotification())
+            startForeground(1, notif)
         }
 
-        if (intent != null && intent.hasExtra("isMediaLobby") && !isCallInitialized) {
+        val shouldInit = synchronized(endCallLock) {
+            intent != null && intent.hasExtra("isMediaLobby") && !isCallInitialized && !isInitializingCall
+        }
+        if (shouldInit && intent != null) {
             val mResult = intent.getIntExtra("media_projection_result", 0)
             val mData = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 intent.getParcelableExtra("media_projection_data", Intent::class.java)
@@ -803,16 +951,18 @@ class CallService : Service(), SharedPreferences.OnSharedPreferenceChangeListene
         val newMuted = !_isMuted.value
         _isMuted.value = newMuted
 
-        try {
-            val notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            notificationManager.notify(1, createNotification())
-        } catch (_: Exception) {}
+        if (isCallInitialized && !isEndingCall) {
+            try {
+                val notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                notificationManager.notify(1, createNotification())
+            } catch (_: Exception) {}
+        }
 
         if (isMediaLobby && mediaStreamer != null) {
             return
         }
 
-        if (::webRtcClient.isInitialized) {
+        if (::webRtcClient.isInitialized && !webRtcNeedsReset) {
             webRtcClient.setMute(newMuted)
         }
     }
@@ -912,7 +1062,7 @@ class CallService : Service(), SharedPreferences.OnSharedPreferenceChangeListene
                 val prefs = getSharedPreferences("ProxiTapSettings", Context.MODE_PRIVATE)
                 val rate = customRate ?: prefs.getInt("group_sample_rate", 16000)
                 Log.d("CallService", "Restarting MediaStreamer for Group Voice at sample rate: $rate")
-                try { mediaStreamer?.stop() } catch (_: Exception) {}
+                try { mediaStreamer?.stopAndAwait(800L) } catch (_: Exception) {}
 
                 val newStreamer = MediaStreamer(this@CallService)
                 mediaStreamer = newStreamer
@@ -972,23 +1122,29 @@ class CallService : Service(), SharedPreferences.OnSharedPreferenceChangeListene
         var newIndex = currentIndex
         if (ping != null && loss != null) {
             if (ping > 220 || loss > 8f) {
-                newIndex = (currentIndex - 2).coerceAtLeast(0)
+                newIndex = (currentIndex - 2).coerceIn(0, targetIndex)
                 successiveExcellentReadings = 0
             } else if (ping > 120 || loss > 4f) {
-                newIndex = (currentIndex - 1).coerceAtLeast(0)
+                val stepDown = if (currentIndex >= 4) 2 else 1
+                newIndex = (currentIndex - stepDown).coerceIn(0, targetIndex)
                 successiveExcellentReadings = 0
             } else if (ping > 75 || loss > 1.5f) {
-                newIndex = (currentIndex - 1).coerceAtLeast(0)
+                newIndex = (currentIndex - 1).coerceIn(0, targetIndex)
                 successiveExcellentReadings = 0
             } else if (ping <= 45 && loss <= 0.5f) {
                 successiveExcellentReadings++
                 if (successiveExcellentReadings >= 2) {
-                    newIndex = (currentIndex + 1).coerceAtMost(targetIndex)
+                    newIndex = (currentIndex + 1).coerceIn(0, targetIndex)
                     successiveExcellentReadings = 0
+                } else {
+                    newIndex = currentIndex.coerceAtMost(targetIndex)
                 }
             } else {
                 successiveExcellentReadings = 0
+                newIndex = currentIndex.coerceAtMost(targetIndex)
             }
+        } else {
+            newIndex = currentIndex.coerceAtMost(targetIndex)
         }
 
         val newBitrate = steps[newIndex]
@@ -1029,6 +1185,7 @@ class CallService : Service(), SharedPreferences.OnSharedPreferenceChangeListene
         peerPings.keys.retainAll(validIds)
         smoothedPings.keys.retainAll(validIds)
         smoothedLosses.keys.retainAll(validIds)
+        peerMediaLosses.keys.retainAll(validIds)
         synchronized(_peerQualities) {
             val currentMap = _peerQualities.value.toMutableMap()
             if (currentMap.keys.retainAll(validIds)) {
@@ -1108,8 +1265,6 @@ class CallService : Service(), SharedPreferences.OnSharedPreferenceChangeListene
                     }
                 }
             }
-
-            srv.startServer(port)
 
             val hostSignalingCallback = object : WebRtcClient.SignalingCallback {
                 override fun onOfferCreated(peerId: String, sdp: String) {
@@ -1196,93 +1351,107 @@ class CallService : Service(), SharedPreferences.OnSharedPreferenceChangeListene
 
             callScope.launch {
                 srv.incomingMessages.collect { (senderId, json) ->
-                    when (json.optString("type")) {
-                        "PONG" -> {
-                            val timestamp = json.optLong("timestamp")
-                            if (timestamp > 0L) {
-                                peerPings[senderId] = System.currentTimeMillis() - timestamp
-                            }
-                        }
-                        "JOIN" -> {
-                            Log.d("CallService", "Peer $senderId joined.")
-                            val newIp = srv.peerIpAddresses[senderId]
-                            val oldIp = hostPeerIps[senderId]
-                            if (oldIp != null && oldIp != newIp && !srv.peerIpAddresses.containsValue(oldIp)) {
-                                directUdpStreamer?.removePeer(oldIp)
-                                if (!isMediaLobby) webRtcUdpRelay?.removePeer(oldIp)
-                            }
-                            if (newIp != null) {
-                                hostPeerIps[senderId] = newIp
-                            }
-                            setupPeerSession(senderId)
-                        }
-                        "REQUEST_OFFER" -> {
-                            Log.d("CallService", "Peer $senderId requested fresh WebRTC OFFER")
-                            showToast("Re-syncing audio channel with client...")
-                            setupPeerSession(senderId)
-                        }
-                        "LEAVE" -> {
-                            Log.d("CallService", "Peer $senderId left.")
-                            val leftIp = json.optString("peerIp", "").ifEmpty { null }
-                                ?: hostPeerIps.remove(senderId)
-                                ?: srv.peerIpAddresses[senderId]
-                            hostPeerIps.remove(senderId)
-                            peerPings.remove(senderId)
-                            smoothedPings.remove(senderId)
-                            smoothedLosses.remove(senderId)
-                            synchronized(_peerQualities) {
-                                val currentMap = _peerQualities.value.toMutableMap()
-                                if (currentMap.remove(senderId) != null) {
-                                    _peerQualities.value = currentMap
+                    try {
+                        when (json.optString("type")) {
+                            "PONG" -> {
+                                val timestamp = json.optLong("timestamp")
+                                if (timestamp > 0L) {
+                                    peerPings[senderId] = System.currentTimeMillis() - timestamp
                                 }
                             }
-                            if (!isMediaLobby) {
-                                webRtcClient.removePeerConnection(senderId)
-                                myIcePort = null
-                                udpProxy?.resetTarget()
-                                while (outgoingRtcWsChannel.tryReceive().isSuccess) { /* clear stale ICE/DTLS packets */ }
-                                successiveExcellentReadings = 0
-                                if (srv.peerIpAddresses.isEmpty()) {
-                                    val configuredBitrate = prefs.getInt("opus_bitrate", 64000).coerceAtLeast(8000)
-                                    currentDynamicBitrate = configuredBitrate
-                                    webRtcClient.opusBitrateBps = configuredBitrate
-                                }
-                                if (leftIp != null && !srv.peerIpAddresses.containsValue(leftIp)) {
-                                    webRtcUdpRelay?.removePeer(leftIp)
-                                } else if (srv.peerIpAddresses.isEmpty()) {
-                                    webRtcUdpRelay?.clearPeer()
-                                }
-                            } else if (!isGroupVoice) {
-                                if (leftIp != null && !srv.peerIpAddresses.containsValue(leftIp)) {
-                                    directUdpStreamer?.removePeer(leftIp)
-                                }
-                            } else {
-                                mediaStreamer?.removePeerAudio("spk_${senderId.hashCode() and 0xFFFF}")
-                            }
-                        }
-                        "PARTICIPANTS_UPDATE" -> {
-                            handleParticipantsUpdate(json)
-                        }
-                        "ANSWER" -> {
-                            if (!isMediaLobby) {
-                                webRtcClient.handleRemoteAnswer(senderId, json.getString("sdp"))
-                            }
-                        }
-                        "ICE" -> {
-                            if (!isMediaLobby) {
-                                val rawSdp = json.getString("sdp")
-                                if (extractRtpLoopbackPort(rawSdp) != null) {
-                                    val proxy = ensureUdpProxy()
-                                    val rewrittenSdp = rewriteRemoteIceCandidate(rawSdp, proxy.localListenPort)
-                                    webRtcClient.handleRemoteIceCandidate(
-                                        senderId,
-                                        json.getString("sdpMid"),
-                                        json.getInt("sdpMLineIndex"),
-                                        rewrittenSdp
-                                    )
+                            "MEDIA_STATS" -> {
+                                val reportedLoss = json.optDouble("lossRate", -1.0).toFloat()
+                                if (reportedLoss >= 0f) {
+                                    peerMediaLosses[senderId] = reportedLoss.coerceIn(0f, 100f)
                                 }
                             }
+                            "JOIN" -> {
+                                Log.d("CallService", "Peer $senderId joined.")
+                                val newIp = srv.peerIpAddresses[senderId]
+                                val oldIp = hostPeerIps[senderId]
+                                if (oldIp != null && oldIp != newIp && !srv.peerIpAddresses.containsValue(oldIp)) {
+                                    directUdpStreamer?.removePeer(oldIp)
+                                    if (!isMediaLobby) webRtcUdpRelay?.removePeer(oldIp)
+                                }
+                                if (newIp != null) {
+                                    hostPeerIps[senderId] = newIp
+                                }
+                                setupPeerSession(senderId)
+                            }
+                            "REQUEST_OFFER" -> {
+                                Log.d("CallService", "Peer $senderId requested fresh WebRTC OFFER")
+                                showToast("Re-syncing audio channel with client...")
+                                setupPeerSession(senderId)
+                            }
+                            "LEAVE" -> {
+                                Log.d("CallService", "Peer $senderId left.")
+                                val leftIp = json.optString("peerIp", "").ifEmpty { null }
+                                    ?: hostPeerIps.remove(senderId)
+                                    ?: srv.peerIpAddresses[senderId]
+                                hostPeerIps.remove(senderId)
+                                peerPings.remove(senderId)
+                                smoothedPings.remove(senderId)
+                                smoothedLosses.remove(senderId)
+                                peerMediaLosses.remove(senderId)
+                                synchronized(_peerQualities) {
+                                    val currentMap = _peerQualities.value.toMutableMap()
+                                    if (currentMap.remove(senderId) != null) {
+                                        _peerQualities.value = currentMap
+                                    }
+                                }
+                                if (!isMediaLobby) {
+                                    webRtcClient.removePeerConnection(senderId)
+                                    myIcePort = null
+                                    udpProxy?.resetTarget()
+                                    while (outgoingRtcWsChannel.tryReceive().isSuccess) { /* clear stale ICE/DTLS packets */ }
+                                    successiveExcellentReadings = 0
+                                    if (srv.peerIpAddresses.isEmpty()) {
+                                        val configuredBitrate = prefs.getInt("opus_bitrate", 64000).coerceAtLeast(8000)
+                                        currentDynamicBitrate = configuredBitrate
+                                        webRtcClient.opusBitrateBps = configuredBitrate
+                                    }
+                                    if (leftIp != null && !srv.peerIpAddresses.containsValue(leftIp)) {
+                                        webRtcUdpRelay?.removePeer(leftIp)
+                                    } else if (srv.peerIpAddresses.isEmpty()) {
+                                        webRtcUdpRelay?.clearPeer()
+                                    }
+                                } else if (!isGroupVoice) {
+                                    if (leftIp != null && !srv.peerIpAddresses.containsValue(leftIp)) {
+                                        directUdpStreamer?.removePeer(leftIp)
+                                    }
+                                } else {
+                                    mediaStreamer?.removePeerAudio("spk_${senderId.hashCode() and 0xFFFF}")
+                                }
+                            }
+                            "PARTICIPANTS_UPDATE" -> {
+                                handleParticipantsUpdate(json)
+                            }
+                            "ANSWER" -> {
+                                if (!isMediaLobby) {
+                                    val sdp = json.optString("sdp")
+                                    if (sdp.isNotEmpty()) {
+                                        webRtcClient.handleRemoteAnswer(senderId, sdp)
+                                    }
+                                }
+                            }
+                            "ICE" -> {
+                                if (!isMediaLobby) {
+                                    val rawSdp = json.optString("sdp")
+                                    if (rawSdp.isNotEmpty() && extractRtpLoopbackPort(rawSdp) != null) {
+                                        val proxy = ensureUdpProxy()
+                                        val rewrittenSdp = rewriteRemoteIceCandidate(rawSdp, proxy.localListenPort)
+                                        webRtcClient.handleRemoteIceCandidate(
+                                            senderId,
+                                            json.optString("sdpMid"),
+                                            json.optInt("sdpMLineIndex", 0),
+                                            rewrittenSdp
+                                        )
+                                    }
+                                }
+                            }
                         }
+                    } catch (e: Exception) {
+                        Log.w("CallService", "Error processing host signaling message: ${e.message}")
                     }
                 }
             }
@@ -1296,6 +1465,8 @@ class CallService : Service(), SharedPreferences.OnSharedPreferenceChangeListene
                     }
                 }
             }
+
+            srv.startServer(port)
         }
     }
 
@@ -1361,7 +1532,6 @@ class CallService : Service(), SharedPreferences.OnSharedPreferenceChangeListene
             )
             signalingClient = client
             val resolvedSessionId = if (mode == "nan" && sessionId.isBlank()) nanImpl.currentSessionId else sessionId
-            client.connect(myPeerId, deviceName, pin = pin, sessionId = resolvedSessionId)
 
             var hasConnectedOnce = false
             var connectedTimestamp = 0L
@@ -1464,138 +1634,145 @@ class CallService : Service(), SharedPreferences.OnSharedPreferenceChangeListene
 
             callScope.launch {
                 client.incomingMessages.collect { json ->
-                    when (json.optString("type")) {
-                        "PONG" -> {
-                            val timestamp = json.optLong("timestamp")
-                            if (timestamp > 0L) {
-                                peerPings["HOST"] = System.currentTimeMillis() - timestamp
-                            }
-                        }
-                        "WELCOME" -> {
-                            val token = json.optInt("udpAuthToken", 0)
-                            if (token != 0) {
-                                directUdpStreamer?.updateAuthToken(token)
-                                webRtcUdpRelay?.updateAuthToken(token)
-                            }
-                        }
-                        "QUALITIES_UPDATE" -> {
-                            val array = json.getJSONArray("qualities")
-                            val currentParts = _rawParticipants.value
-                            val validIds = currentParts.map { it.id }.toSet()
-                            val updatedIds = HashSet<String>()
-                            synchronized(_peerQualities) {
-                                val newQualities = _peerQualities.value.toMutableMap()
-                                for (i in 0 until array.length()) {
-                                    val obj = array.getJSONObject(i)
-                                    val peerId = obj.getString("peerId")
-                                    if (peerId == myPeerId) continue
-                                    if (validIds.isNotEmpty() && peerId !in validIds) continue
-                                    val part = currentParts.find { it.id == peerId }
-                                    val ping = obj.getLong("pingMs")
-                                    val loss = obj.getDouble("packetLossRate")
-                                    val bRate = obj.optInt("bitrateBps", -1)
-                                    updatedIds.add(peerId)
-                                    newQualities[peerId] = PeerQuality(
-                                        peerId = peerId,
-                                        deviceName = part?.name ?: "Unknown Device",
-                                        pingMs = if (ping >= 0) ping else null,
-                                        packetLossRate = if (loss >= 0) loss.toFloat() else null,
-                                        isHost = part?.isHost ?: false,
-                                        bitrateBps = if (bRate >= 0) bRate else null
-                                    )
+                    try {
+                        when (json.optString("type")) {
+                            "PONG" -> {
+                                val timestamp = json.optLong("timestamp")
+                                if (timestamp > 0L) {
+                                    peerPings["HOST"] = System.currentTimeMillis() - timestamp
                                 }
-                                newQualities.keys.retainAll { key ->
-                                    key == "HOST" || (key in updatedIds && (validIds.isEmpty() || key in validIds))
-                                }
-                                _peerQualities.value = newQualities
                             }
-                        }
-                        "REJECT" -> {
-                            val reason = json.optString("reason", "Connection rejected")
-                            Log.w("CallService", "Rejected by Host: $reason")
-                            showToast("Connection failed: $reason", Toast.LENGTH_LONG)
-                            endCall(sendLeave = false)
-                            sendBroadcast(Intent("com.tylerhats.proxitap.CALL_ENDED").setPackage(packageName))
-                        }
-                        "SESSION_CLOSED" -> {
-                            Log.d("CallService", "Host closed the session. Ending call.")
-                            showToast("Host ended the lobby")
-                            endCall(sendLeave = false)
-                            sendBroadcast(Intent("com.tylerhats.proxitap.CALL_ENDED").setPackage(packageName))
-                        }
-                        else -> {
-                            if (json.has("target") && json.getString("target") != myPeerId) return@collect
-                            when (json.optString("type")) {
-                                "PARTICIPANTS_UPDATE" -> {
-                                    handleParticipantsUpdate(json)
+                            "WELCOME" -> {
+                                val token = json.optInt("udpAuthToken", 0)
+                                if (token != 0) {
+                                    directUdpStreamer?.updateAuthToken(token)
+                                    webRtcUdpRelay?.updateAuthToken(token)
                                 }
-                                "SETTINGS" -> {
-                                    val bitrate = json.optInt("opusBitrate", 64000).coerceIn(8000, 256000)
-                                    val dtx = json.optBoolean("opusDtx", true)
-                                    val dtxThresh = json.optDouble("dtxThreshold", 50.0).toFloat().coerceIn(10f, 250f)
-                                    val ns = json.optBoolean("nsEnabled", true)
-                                    val aec = json.optBoolean("aecEnabled", true)
-                                    val rawSampleRate = json.optInt("groupSampleRate", 16000)
-                                    val groupSampleRate = if (rawSampleRate in setOf(8000, 16000, 32000, 44100)) rawSampleRate else 16000
+                            }
+                            "QUALITIES_UPDATE" -> {
+                                val array = json.optJSONArray("qualities") ?: return@collect
+                                val currentParts = _rawParticipants.value
+                                val validIds = currentParts.map { it.id }.toSet()
+                                val updatedIds = HashSet<String>()
+                                synchronized(_peerQualities) {
+                                    val newQualities = _peerQualities.value.toMutableMap()
+                                    for (i in 0 until array.length()) {
+                                        val obj = array.optJSONObject(i) ?: continue
+                                        val peerId = obj.optString("peerId")
+                                        if (peerId.isEmpty() || peerId == myPeerId) continue
+                                        if (validIds.isNotEmpty() && peerId !in validIds) continue
+                                        val part = currentParts.find { it.id == peerId }
+                                        val ping = obj.optLong("pingMs", -1L)
+                                        val loss = obj.optDouble("packetLossRate", -1.0)
+                                        val bRate = obj.optInt("bitrateBps", -1)
+                                        updatedIds.add(peerId)
+                                        newQualities[peerId] = PeerQuality(
+                                            peerId = peerId,
+                                            deviceName = part?.name ?: "Unknown Device",
+                                            pingMs = if (ping >= 0) ping else null,
+                                            packetLossRate = if (loss >= 0) loss.toFloat() else null,
+                                            isHost = part?.isHost ?: false,
+                                            bitrateBps = if (bRate >= 0) bRate else null
+                                        )
+                                    }
+                                    newQualities.keys.retainAll { key ->
+                                        key == "HOST" || (key in updatedIds && (validIds.isEmpty() || key in validIds))
+                                    }
+                                    _peerQualities.value = newQualities
+                                }
+                            }
+                            "REJECT" -> {
+                                val reason = json.optString("reason", "Connection rejected")
+                                Log.w("CallService", "Rejected by Host: $reason")
+                                showToast("Connection failed: $reason", Toast.LENGTH_LONG)
+                                endCall(sendLeave = false)
+                                sendBroadcast(Intent("com.tylerhats.proxitap.CALL_ENDED").setPackage(packageName))
+                            }
+                            "SESSION_CLOSED" -> {
+                                Log.d("CallService", "Host closed the session. Ending call.")
+                                showToast("Host ended the lobby")
+                                endCall(sendLeave = false)
+                                sendBroadcast(Intent("com.tylerhats.proxitap.CALL_ENDED").setPackage(packageName))
+                            }
+                            else -> {
+                                if (json.has("target") && json.optString("target") != myPeerId) return@collect
+                                when (json.optString("type")) {
+                                    "PARTICIPANTS_UPDATE" -> {
+                                        handleParticipantsUpdate(json)
+                                    }
+                                    "SETTINGS" -> {
+                                        val bitrate = json.optInt("opusBitrate", 64000).coerceIn(8000, 256000)
+                                        val dtx = json.optBoolean("opusDtx", true)
+                                        val dtxThresh = json.optDouble("dtxThreshold", 50.0).toFloat().coerceIn(10f, 250f)
+                                        val ns = json.optBoolean("nsEnabled", true)
+                                        val aec = json.optBoolean("aecEnabled", true)
+                                        val rawSampleRate = json.optInt("groupSampleRate", 16000)
+                                        val groupSampleRate = if (rawSampleRate in setOf(8000, 16000, 32000, 44100)) rawSampleRate else 16000
 
-                                    val localPrefs = getSharedPreferences("ProxiTapSettings", Context.MODE_PRIVATE)
-                                    val oldSampleRate = localPrefs.getInt("group_sample_rate", 16000)
-                                    val oldNs = localPrefs.getBoolean("ns_enabled", true)
-                                    val oldAec = localPrefs.getBoolean("aec_enabled", true)
+                                        val localPrefs = getSharedPreferences("ProxiTapSettings", Context.MODE_PRIVATE)
+                                        val oldSampleRate = localPrefs.getInt("group_sample_rate", 16000)
+                                        val oldNs = localPrefs.getBoolean("ns_enabled", true)
+                                        val oldAec = localPrefs.getBoolean("aec_enabled", true)
 
-                                    val sampleRateChanged = oldSampleRate != groupSampleRate
-                                    val nsChanged = oldNs != ns
-                                    val aecChanged = oldAec != aec
+                                        val sampleRateChanged = oldSampleRate != groupSampleRate
+                                        val nsChanged = oldNs != ns
+                                        val aecChanged = oldAec != aec
 
-                                    localPrefs.unregisterOnSharedPreferenceChangeListener(this@CallService)
-                                    localPrefs.edit()
-                                        .putBoolean("opus_dtx", dtx)
-                                        .putFloat("dtx_threshold", dtxThresh)
-                                        .putBoolean("ns_enabled", ns)
-                                        .putBoolean("aec_enabled", aec)
-                                        .putInt("group_sample_rate", groupSampleRate)
-                                        .apply()
-                                    localPrefs.registerOnSharedPreferenceChangeListener(this@CallService)
+                                        localPrefs.unregisterOnSharedPreferenceChangeListener(this@CallService)
+                                        localPrefs.edit()
+                                            .putBoolean("opus_dtx", dtx)
+                                            .putFloat("dtx_threshold", dtxThresh)
+                                            .putBoolean("ns_enabled", ns)
+                                            .putBoolean("aec_enabled", aec)
+                                            .putInt("group_sample_rate", groupSampleRate)
+                                            .apply()
+                                        localPrefs.registerOnSharedPreferenceChangeListener(this@CallService)
 
-                                    if (!isMediaLobby) {
-                                        webRtcClient.opusBitrateBps = bitrate
-                                        webRtcClient.opusDtxEnabled = dtx
-                                        webRtcClient.isNoiseSuppressionEnabled = ns
-                                        webRtcClient.isAcousticEchoCancellationEnabled = aec
-                                        webRtcClient.applyAudioSettingsToActiveConnections()
-                                        if (nsChanged || aecChanged) {
-                                            webRtcClient.updateAudioConstraints(ns, aec)
+                                        if (!isMediaLobby) {
+                                            webRtcClient.opusBitrateBps = bitrate
+                                            webRtcClient.opusDtxEnabled = dtx
+                                            webRtcClient.isNoiseSuppressionEnabled = ns
+                                            webRtcClient.isAcousticEchoCancellationEnabled = aec
+                                            webRtcClient.applyAudioSettingsToActiveConnections()
+                                            if (nsChanged || aecChanged) {
+                                                webRtcClient.updateAudioConstraints(ns, aec)
+                                            }
+                                        } else if (isGroupVoice) {
+                                            mediaStreamer?.updateDtxSettings(dtx, dtxThresh)
+                                            if (sampleRateChanged || nsChanged || aecChanged) {
+                                                restartMediaStreamerForGroupVoice(groupSampleRate)
+                                            }
                                         }
-                                    } else if (isGroupVoice) {
-                                        mediaStreamer?.updateDtxSettings(dtx, dtxThresh)
-                                        if (sampleRateChanged || nsChanged || aecChanged) {
-                                            restartMediaStreamerForGroupVoice(groupSampleRate)
+                                    }
+                                    "OFFER" -> {
+                                        if (!isMediaLobby) {
+                                            val sdp = json.optString("sdp")
+                                            if (sdp.isNotEmpty()) {
+                                                webRtcClient.createPeerConnection("HOST", isHost = false, signalingCallback)
+                                                webRtcClient.handleRemoteOffer("HOST", sdp, signalingCallback)
+                                            }
+                                        }
+                                    }
+                                    "ICE" -> {
+                                        if (!isMediaLobby) {
+                                            val rawSdp = json.optString("sdp")
+                                            if (rawSdp.isNotEmpty() && extractRtpLoopbackPort(rawSdp) != null) {
+                                                val proxy = ensureUdpProxy()
+                                                val rewrittenSdp = rewriteRemoteIceCandidate(rawSdp, proxy.localListenPort)
+                                                webRtcClient.handleRemoteIceCandidate(
+                                                    "HOST",
+                                                    json.optString("sdpMid"),
+                                                    json.optInt("sdpMLineIndex", 0),
+                                                    rewrittenSdp
+                                                )
+                                            }
                                         }
                                     }
                                 }
-                                "OFFER" -> {
-                                    if (!isMediaLobby) {
-                                        webRtcClient.createPeerConnection("HOST", isHost = false, signalingCallback)
-                                        webRtcClient.handleRemoteOffer("HOST", json.getString("sdp"), signalingCallback)
-                                    }
-                                }
-                                "ICE" -> {
-                                    if (!isMediaLobby) {
-                                        val rawSdp = json.getString("sdp")
-                                        if (extractRtpLoopbackPort(rawSdp) != null) {
-                                            val proxy = ensureUdpProxy()
-                                            val rewrittenSdp = rewriteRemoteIceCandidate(rawSdp, proxy.localListenPort)
-                                            webRtcClient.handleRemoteIceCandidate(
-                                                "HOST",
-                                                json.getString("sdpMid"),
-                                                json.getInt("sdpMLineIndex"),
-                                                rewrittenSdp
-                                            )
-                                        }
-                                    }
-                                }
                             }
                         }
+                    } catch (e: Exception) {
+                        Log.w("CallService", "Error processing peer signaling message: ${e.message}")
                     }
                 }
             }
@@ -1609,6 +1786,8 @@ class CallService : Service(), SharedPreferences.OnSharedPreferenceChangeListene
                     }
                 }
             }
+
+            client.connect(myPeerId, deviceName, pin = pin, sessionId = resolvedSessionId)
         }
     }
 
@@ -1617,8 +1796,10 @@ class CallService : Service(), SharedPreferences.OnSharedPreferenceChangeListene
             if (isEndingCall) return
             isEndingCall = true
             try {
-                Log.d("CallService", "Ending call and resetting service cleanly")
+                Log.d("CallService", "Ending call and resetting service cleanly (non-blocking)")
                 val endedCallGen = callLifecycleGen.incrementAndGet()
+                sessionEpoch.incrementAndGet()
+                minAcceptedStartEpoch = nextStartEpoch.get()
                 val nanToken = nanImpl.currentLifecycleToken()
                 val hotspotToken = hotspotImpl.currentLifecycleToken()
 
@@ -1633,11 +1814,15 @@ class CallService : Service(), SharedPreferences.OnSharedPreferenceChangeListene
                 isHostSignaling = false
                 _isHostSignalingFlow.value = false
 
+                val prevInitJob = activeInitJob
+                activeInitJob = null
+
                 // Cancel per-call coroutines and create a fresh scope + initDeferred for the next call
                 try { callScope.cancel() } catch (_: Exception) {}
                 callScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
                 initDeferred = CompletableDeferred()
                 isCallInitialized = false
+                isInitializingCall = false
 
                 _isSpeaking.value = false
                 _rawParticipants.value = emptyList()
@@ -1662,31 +1847,27 @@ class CallService : Service(), SharedPreferences.OnSharedPreferenceChangeListene
                 smoothedPings.clear()
                 smoothedLosses.clear()
                 hostPeerIps.clear()
+                peerMediaLosses.clear()
                 successiveExcellentReadings = 0
                 myPeerId = UUID.randomUUID().toString()
 
-                if (::audioManagerCompat.isInitialized) {
-                    try { audioManagerCompat.stopCallMode() } catch (_: Exception) {}
+                val rtcToDispose = if (::webRtcClient.isInitialized && !webRtcNeedsReset) {
+                    webRtcNeedsReset = true
+                    webRtcClient
+                } else {
+                    null
                 }
 
-                try { hardwarePttManager?.stop() } catch (_: Exception) {}
-                releaseCallLocks()
-
-                if (::webRtcClient.isInitialized) {
-                    try { webRtcClient.dispose() } catch (_: Exception) {}
-                    webRtcClient = createFreshWebRtcClient()
-                }
-
-                try { udpProxy?.stop() } catch (_: Exception) {}
+                val proxyToStop = udpProxy
                 udpProxy = null
 
-                try { directUdpStreamer?.stop() } catch (_: Exception) {}
+                val directUdpToStop = directUdpStreamer
                 directUdpStreamer = null
 
-                try { webRtcUdpRelay?.stop() } catch (_: Exception) {}
+                val rtcRelayToStop = webRtcUdpRelay
                 webRtcUdpRelay = null
 
-                try { mediaStreamer?.stop() } catch (_: Exception) {}
+                val mediaToStop = mediaStreamer
                 mediaStreamer = null
 
                 nanImpl.onPeerNetworkAvailable = null
@@ -1702,27 +1883,43 @@ class CallService : Service(), SharedPreferences.OnSharedPreferenceChangeListene
                     nm.cancel(1)
                 } catch (_: Exception) {}
 
-                // Flush LEAVE / SESSION_CLOSED over the active transport before tearing down NAN/Hotspot
-                serviceScope.launch {
-                    try {
-                        if (!wasHost && clientToClose != null) {
-                            if (sendLeave) {
+                val prevTeardown = activeTeardownJob
+                activeTeardownJob = teardownScope.launch {
+                    prevTeardown?.let { withTimeoutOrNull(2500L) { it.join() } }
+                    teardownMutex.withLock {
+                        prevInitJob?.let { withTimeoutOrNull(1500L) { it.join() } }
+                        try {
+                            if (::audioManagerCompat.isInitialized) {
+                                try { audioManagerCompat.stopCallMode() } catch (_: Exception) {}
+                            }
+                            try { hardwarePttManager?.stop() } catch (_: Exception) {}
+                            releaseCallLocks()
+
+                            if (!wasHost && clientToClose != null) {
+                                if (sendLeave) {
+                                    try {
+                                        clientToClose.sendMessageSuspend(JSONObject().apply { put("type", "LEAVE") })
+                                    } catch (_: Exception) {}
+                                }
                                 try {
-                                    clientToClose.sendMessageSuspend(JSONObject().apply { put("type", "LEAVE") })
+                                    clientToClose.disconnectSuspend()
                                 } catch (_: Exception) {}
                             }
                             try {
-                                clientToClose.disconnectSuspend()
+                                serverToStop?.stopServerAndAwait()
                             } catch (_: Exception) {}
-                        }
-                        try {
-                            serverToStop?.stopServerAndAwait()
-                        } catch (_: Exception) {}
-                    } finally {
-                        nanImpl.stopIfTokenMatches(nanToken)
-                        hotspotImpl.stopIfTokenMatches(hotspotToken)
-                        if (callLifecycleGen.get() == endedCallGen) {
-                            stopSelf()
+
+                            try { mediaToStop?.stopAndAwait(1000L) } catch (_: Exception) {}
+                            try { proxyToStop?.stopAndAwait(1000L) } catch (_: Exception) {}
+                            try { directUdpToStop?.stopAndAwait(1000L) } catch (_: Exception) {}
+                            try { rtcRelayToStop?.stopAndAwait(1000L) } catch (_: Exception) {}
+                            try { rtcToDispose?.dispose() } catch (_: Exception) {}
+                        } finally {
+                            nanImpl.stopIfTokenMatches(nanToken)
+                            hotspotImpl.stopIfTokenMatches(hotspotToken)
+                            if (callLifecycleGen.get() == endedCallGen) {
+                                stopSelf()
+                            }
                         }
                     }
                 }
@@ -1735,7 +1932,7 @@ class CallService : Service(), SharedPreferences.OnSharedPreferenceChangeListene
     override fun onDestroy() {
         super.onDestroy()
         Log.d("CallService", "Service Destroyed")
-        if (isCallInitialized || signalingServer != null || signalingClient != null) {
+        if (isCallInitialized || isInitializingCall || signalingServer != null || signalingClient != null) {
             endCall(sendLeave = false)
             try { nanImpl.stop() } catch (_: Exception) {}
             try { hotspotImpl.stop() } catch (_: Exception) {}
@@ -1745,6 +1942,11 @@ class CallService : Service(), SharedPreferences.OnSharedPreferenceChangeListene
         try { hardwarePttManager?.release() } catch (_: Exception) {}
         hardwarePttManager = null
         try { serviceScope.cancel() } catch (_: Exception) {}
+        val pendingTeardown = activeTeardownJob
+        teardownScope.launch {
+            withTimeoutOrNull(3000L) { pendingTeardown?.join() }
+            try { teardownScope.cancel() } catch (_: Exception) {}
+        }
     }
 
     private fun createNotificationChannel() {

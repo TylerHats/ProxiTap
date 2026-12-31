@@ -15,8 +15,11 @@ import android.media.audiofx.AutomaticGainControl
 import android.media.audiofx.NoiseSuppressor
 import android.media.projection.MediaProjection
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.Process
 import android.util.Log
+import java.util.Arrays
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
@@ -35,6 +38,10 @@ class MediaStreamer(private val context: Context) {
     private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
 
     private var mediaProjection: MediaProjection? = null
+    @Volatile
+    private var projectionCallback: MediaProjection.Callback? = null
+    @Volatile
+    private var onProjectionStoppedCallback: (() -> Unit)? = null
     @Volatile
     private var audioRecord: AudioRecord? = null
     @Volatile
@@ -59,13 +66,19 @@ class MediaStreamer(private val context: Context) {
     @Volatile
     private var routeSwitchCooldownUntil = 0L
 
+    private val lifecycleLock = Any()
+    @Volatile
+    private var stopGen = 0L
     private var playbackQueue: ArrayBlockingQueue<RxAudioChunk>? = null
     private var captureThread: Thread? = null
     private var playbackThread: Thread? = null
+    private var groupMixerThread: Thread? = null
 
     // Multi-speaker mixer state for Group Voice
     private val mixerLock = Object()
     private val mixerQueues = ConcurrentHashMap<String, ArrayDeque<ByteArray>>()
+    @Volatile
+    private var mixerWaitingForData = false
 
     private val SAMPLE_RATE = 48000
     private val CHANNEL_CONFIG_IN_MEDIA = AudioFormat.CHANNEL_IN_STEREO
@@ -97,11 +110,52 @@ class MediaStreamer(private val context: Context) {
         }
     }
 
+    private fun handleProjectionRevoked(
+        stoppedProjection: MediaProjection,
+        callback: MediaProjection.Callback
+    ) {
+        val listenerToInvoke: (() -> Unit)?
+        val capThread: Thread?
+        val recToRelease: AudioRecord?
+        synchronized(lifecycleLock) {
+            if (mediaProjection !== stoppedProjection) {
+                try { stoppedProjection.unregisterCallback(callback) } catch (_: Exception) {}
+                return
+            }
+            isCapturing = false
+            listenerToInvoke = onProjectionStoppedCallback
+            onProjectionStoppedCallback = null
+            projectionCallback = null
+            mediaProjection = null
+            try { stoppedProjection.unregisterCallback(callback) } catch (_: Exception) {}
+            recToRelease = audioRecord
+            audioRecord = null
+            try { recToRelease?.stop() } catch (_: Exception) {}
+            capThread = captureThread
+            captureThread = null
+            capThread?.interrupt()
+        }
+        if (capThread != null || recToRelease != null) {
+            Thread({
+                val self = Thread.currentThread()
+                if (capThread != null && capThread !== self) {
+                    try { capThread.join(300L) } catch (_: InterruptedException) {}
+                }
+                try { recToRelease?.release() } catch (_: Exception) {}
+            }, "ProxiTap-ProjRevokeCleanup").apply {
+                isDaemon = true
+                start()
+            }
+        }
+        listenerToInvoke?.invoke()
+    }
+
     @SuppressLint("MissingPermission")
     fun startCapture(
         projection: MediaProjection,
         enableSilenceSuppression: Boolean = true,
         onCaptureBlockedHint: (() -> Unit)? = null,
+        onProjectionStopped: (() -> Unit)? = null,
         onAudioDataReceived: (ByteArray) -> Unit
     ) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
@@ -109,86 +163,116 @@ class MediaStreamer(private val context: Context) {
             return
         }
 
-        mediaProjection = projection
-        isMicrophoneCapture = false
-
-        val config = AudioPlaybackCaptureConfiguration.Builder(projection)
-            .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
-            .addMatchingUsage(AudioAttributes.USAGE_GAME)
-            .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
-            .build()
-
-        val format = AudioFormat.Builder()
-            .setEncoding(AUDIO_FORMAT)
-            .setSampleRate(SAMPLE_RATE)
-            .setChannelMask(CHANNEL_CONFIG_IN_MEDIA)
-            .build()
-
-        // 5ms Stereo 16-bit PCM @ 48kHz = 960 bytes (single unfragmented Wi-Fi UDP packet)
-        val frameSize = (SAMPLE_RATE * 2 * 2 * 0.005).toInt()
-        val minBufSize = AudioRecord.getMinBufferSize(SAMPLE_RATE, CHANNEL_CONFIG_IN_MEDIA, AUDIO_FORMAT)
-        val recordBufSize = maxOf(minBufSize, frameSize * 4)
-
-        val record = AudioRecord.Builder()
-            .setAudioFormat(format)
-            .setBufferSizeInBytes(recordBufSize)
-            .setAudioPlaybackCaptureConfig(config)
-            .build()
-        audioRecord = record
-        isCapturing = true
-        record.startRecording()
-
-        captureThread = Thread({
-            try {
-                Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
-            } catch (_: Exception) {}
-
-            val buffer = ByteArray(frameSize)
-            var silentFrames = 0
-            var activeMusicSilentFrames = 0
-            var blockedHintSent = false
-
-            while (isCapturing) {
-                val read = try {
-                    record.read(buffer, 0, buffer.size)
-                } catch (_: Exception) {
-                    break
-                }
-                if (read > 0) {
-                    val data = buffer.copyOf(read)
-                    val isSilent = isDigitalSilence(data, peakThreshold = 2)
-                    if (isSilent) {
-                        silentFrames++
-                        // Check ~1x per second if media is actively playing on device yet capture sees zeros
-                        if (!blockedHintSent && silentFrames % 200 == 0) {
-                            val musicPlaying = try { audioManager.isMusicActive } catch (_: Exception) { false }
-                            if (musicPlaying) {
-                                activeMusicSilentFrames += 200
-                                if (activeMusicSilentFrames >= 800) {
-                                    blockedHintSent = true
-                                    onCaptureBlockedHint?.invoke()
-                                }
-                            } else {
-                                activeMusicSilentFrames = 0
-                            }
-                        }
-                        if (enableSilenceSuppression && silentFrames > 60) {
-                            // After 300ms tail, suppress idle digital zero packets to eliminate RF contention
-                            continue
-                        }
-                    } else {
-                        silentFrames = 0
-                        activeMusicSilentFrames = 0
-                    }
-                    onAudioDataReceived(data)
-                }
+        val callback = object : MediaProjection.Callback() {
+            override fun onStop() {
+                handleProjectionRevoked(projection, this)
             }
-        }, "ProxiTap-MediaCapture").apply { start() }
+        }
+
+        val expectedGen = synchronized(lifecycleLock) {
+            mediaProjection = projection
+            isMicrophoneCapture = false
+            onProjectionStoppedCallback = onProjectionStopped
+            projectionCallback = callback
+            stopGen
+        }
+
+        try {
+            projection.registerCallback(callback, Handler(Looper.getMainLooper()))
+        } catch (e: Exception) {
+            Log.w("MediaStreamer", "Failed to register MediaProjection.Callback: ${e.message}")
+        }
+
+        val record: AudioRecord
+        val frameSize = (SAMPLE_RATE * 2 * 2 * 0.005).toInt()
+        try {
+            val config = AudioPlaybackCaptureConfiguration.Builder(projection)
+                .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
+                .addMatchingUsage(AudioAttributes.USAGE_GAME)
+                .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
+                .build()
+
+            val format = AudioFormat.Builder()
+                .setEncoding(AUDIO_FORMAT)
+                .setSampleRate(SAMPLE_RATE)
+                .setChannelMask(CHANNEL_CONFIG_IN_MEDIA)
+                .build()
+
+            // 5ms Stereo 16-bit PCM @ 48kHz = 960 bytes (single unfragmented Wi-Fi UDP packet)
+            val minBufSize = AudioRecord.getMinBufferSize(SAMPLE_RATE, CHANNEL_CONFIG_IN_MEDIA, AUDIO_FORMAT)
+            val recordBufSize = maxOf(minBufSize, frameSize * 4)
+
+            record = AudioRecord.Builder()
+                .setAudioFormat(format)
+                .setBufferSizeInBytes(recordBufSize)
+                .setAudioPlaybackCaptureConfig(config)
+                .build()
+        } catch (e: Exception) {
+            Log.e("MediaStreamer", "Failed to start AudioPlaybackCapture", e)
+            handleProjectionRevoked(projection, callback)
+            return
+        }
+
+        synchronized(lifecycleLock) {
+            if (expectedGen != stopGen || mediaProjection !== projection) {
+                try { record.release() } catch (_: Exception) {}
+                return
+            }
+            audioRecord = record
+            isCapturing = true
+            record.startRecording()
+
+            captureThread = Thread({
+                try {
+                    Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
+                } catch (_: Exception) {}
+
+                val buffer = ByteArray(frameSize)
+                var silentFrames = 0
+                var activeMusicSilentFrames = 0
+                var blockedHintSent = false
+
+                while (isCapturing) {
+                    val read = try {
+                        record.read(buffer, 0, buffer.size)
+                    } catch (_: Exception) {
+                        break
+                    }
+                    if (read > 0) {
+                        val isSilent = isDigitalSilence(buffer, length = read, peakThreshold = 2)
+                        if (isSilent) {
+                            silentFrames++
+                            // Check ~1x per second if media is actively playing on device yet capture sees zeros
+                            if (!blockedHintSent && silentFrames % 200 == 0) {
+                                val musicPlaying = try { audioManager.isMusicActive } catch (_: Exception) { false }
+                                if (musicPlaying) {
+                                    activeMusicSilentFrames += 200
+                                    if (activeMusicSilentFrames >= 800) {
+                                        blockedHintSent = true
+                                        onCaptureBlockedHint?.invoke()
+                                    }
+                                } else {
+                                    activeMusicSilentFrames = 0
+                                }
+                            }
+                            if (enableSilenceSuppression && silentFrames > 60) {
+                                // After 300ms tail, suppress idle digital zero packets without allocating
+                                continue
+                            }
+                        } else {
+                            silentFrames = 0
+                            activeMusicSilentFrames = 0
+                        }
+                        onAudioDataReceived(buffer.copyOf(read))
+                    }
+                }
+            }, "ProxiTap-MediaCapture").apply { start() }
+        }
     }
 
     @SuppressLint("MissingPermission")
     fun startMicrophoneCapture(sampleRate: Int, onAudioDataReceived: (ByteArray) -> Unit) {
-        isMicrophoneCapture = true
+        val expectedGen = stopGen
         val format = AudioFormat.Builder()
             .setEncoding(AUDIO_FORMAT)
             .setSampleRate(sampleRate)
@@ -209,78 +293,84 @@ class MediaStreamer(private val context: Context) {
         } catch (e: Exception) {
             Log.e("MediaStreamer", "Error setting initial preferred input device", e)
         }
-        audioRecord = record
+        synchronized(lifecycleLock) {
+            if (expectedGen != stopGen) {
+                try { record.release() } catch (_: Exception) {}
+                return
+            }
+            isMicrophoneCapture = true
+            audioRecord = record
 
-        val nsEnabled = prefs.getBoolean("ns_enabled", true)
-        val aecEnabled = prefs.getBoolean("aec_enabled", true)
-        var ns: NoiseSuppressor? = null
-        var aec: AcousticEchoCanceler? = null
-        var agc: AutomaticGainControl? = null
+            val nsEnabled = prefs.getBoolean("ns_enabled", true)
+            val aecEnabled = prefs.getBoolean("aec_enabled", true)
+            var ns: NoiseSuppressor? = null
+            var aec: AcousticEchoCanceler? = null
+            var agc: AutomaticGainControl? = null
 
-        if (nsEnabled && NoiseSuppressor.isAvailable()) {
-            try {
-                ns = NoiseSuppressor.create(record.audioSessionId)
-                ns?.enabled = true
-            } catch (e: Exception) { Log.e("MediaStreamer", "Failed to enable NoiseSuppressor", e) }
-        }
-        if (aecEnabled && AcousticEchoCanceler.isAvailable()) {
-            try {
-                aec = AcousticEchoCanceler.create(record.audioSessionId)
-                aec?.enabled = true
-            } catch (e: Exception) { Log.e("MediaStreamer", "Failed to enable AcousticEchoCanceler", e) }
-        }
-        if (AutomaticGainControl.isAvailable()) {
-            try {
-                agc = AutomaticGainControl.create(record.audioSessionId)
-                agc?.enabled = true
-            } catch (e: Exception) { Log.w("MediaStreamer", "Failed to enable AGC", e) }
-        }
+            if (nsEnabled && NoiseSuppressor.isAvailable()) {
+                try {
+                    ns = NoiseSuppressor.create(record.audioSessionId)
+                    ns?.enabled = true
+                } catch (e: Exception) { Log.e("MediaStreamer", "Failed to enable NoiseSuppressor", e) }
+            }
+            if (aecEnabled && AcousticEchoCanceler.isAvailable()) {
+                try {
+                    aec = AcousticEchoCanceler.create(record.audioSessionId)
+                    aec?.enabled = true
+                } catch (e: Exception) { Log.e("MediaStreamer", "Failed to enable AcousticEchoCanceler", e) }
+            }
+            if (AutomaticGainControl.isAvailable()) {
+                try {
+                    agc = AutomaticGainControl.create(record.audioSessionId)
+                    agc?.enabled = true
+                } catch (e: Exception) { Log.w("MediaStreamer", "Failed to enable AGC", e) }
+            }
 
-        dtxEnabled = prefs.getBoolean("opus_dtx", true)
-        dtxThreshold = prefs.getFloat("dtx_threshold", 50f)
+            dtxEnabled = prefs.getBoolean("opus_dtx", true)
+            dtxThreshold = prefs.getFloat("dtx_threshold", 50f)
 
-        isCapturing = true
-        record.startRecording()
+            isCapturing = true
+            record.startRecording()
 
-        captureThread = Thread({
-            try {
-                Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
-            } catch (_: Exception) {}
+            captureThread = Thread({
+                try {
+                    Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
+                } catch (_: Exception) {}
 
-            val buffer = ByteArray(frameSize)
-            var hangoverFrames = 0
-            val maxHangover = 30 // 30 * 20ms = 600ms hangover
+                val buffer = ByteArray(frameSize)
+                var hangoverFrames = 0
+                val maxHangover = 30 // 30 * 20ms = 600ms hangover
 
-            try {
-                while (isCapturing) {
-                    val read = try {
-                        record.read(buffer, 0, buffer.size)
-                    } catch (_: Exception) {
-                        break
-                    }
-                    if (read > 0) {
-                        val data = buffer.copyOf(read)
-                        if (dtxEnabled) {
-                            if (isVoiceSilenceRms(data, dtxThreshold)) {
-                                if (hangoverFrames > 0) {
-                                    hangoverFrames--
-                                    onAudioDataReceived(data)
+                try {
+                    while (isCapturing) {
+                        val read = try {
+                            record.read(buffer, 0, buffer.size)
+                        } catch (_: Exception) {
+                            break
+                        }
+                        if (read > 0) {
+                            if (dtxEnabled) {
+                                if (isVoiceSilenceRms(buffer, dtxThreshold, length = read)) {
+                                    if (hangoverFrames > 0) {
+                                        hangoverFrames--
+                                        onAudioDataReceived(buffer.copyOf(read))
+                                    }
+                                } else {
+                                    hangoverFrames = maxHangover
+                                    onAudioDataReceived(buffer.copyOf(read))
                                 }
                             } else {
-                                hangoverFrames = maxHangover
-                                onAudioDataReceived(data)
+                                onAudioDataReceived(buffer.copyOf(read))
                             }
-                        } else {
-                            onAudioDataReceived(data)
                         }
                     }
+                } finally {
+                    try { ns?.release() } catch (_: Exception) {}
+                    try { aec?.release() } catch (_: Exception) {}
+                    try { agc?.release() } catch (_: Exception) {}
                 }
-            } finally {
-                try { ns?.release() } catch (_: Exception) {}
-                try { aec?.release() } catch (_: Exception) {}
-                try { agc?.release() } catch (_: Exception) {}
-            }
-        }, "ProxiTap-GroupMicCapture").apply { start() }
+            }, "ProxiTap-GroupMicCapture").apply { start() }
+        }
     }
 
     fun startPlayback(
@@ -288,6 +378,7 @@ class MediaStreamer(private val context: Context) {
         sampleRate: Int = 48000,
         enableMixer: Boolean = false
     ) {
+        val expectedGen = stopGen
         val channelOut = if (isMono) CHANNEL_CONFIG_OUT_MONO else CHANNEL_CONFIG_OUT
         val format = AudioFormat.Builder()
             .setEncoding(AUDIO_FORMAT)
@@ -334,16 +425,22 @@ class MediaStreamer(private val context: Context) {
         } catch (e: Exception) {
             Log.e("MediaStreamer", "Error setting initial preferred output device", e)
         }
-        audioTrack = track
-        isPlaying = true
-        track.play()
+        synchronized(lifecycleLock) {
+            if (expectedGen != stopGen) {
+                try { track.release() } catch (_: Exception) {}
+                return
+            }
+            audioTrack = track
+            isPlaying = true
+            track.play()
 
-        if (enableMixer) {
-            startGroupMixerPlaybackThread(track)
-        } else {
-            val queue = ArrayBlockingQueue<RxAudioChunk>(16)
-            playbackQueue = queue
-            startMediaPlaybackThread(track, queue, isMono, sampleRate, bytesPerFrame, minBufFrames, minTargetMs)
+            if (enableMixer) {
+                startGroupMixerPlaybackThread(track)
+            } else {
+                val queue = ArrayBlockingQueue<RxAudioChunk>(16)
+                playbackQueue = queue
+                startMediaPlaybackThread(track, queue, isMono, sampleRate, bytesPerFrame, minBufFrames, minTargetMs)
+            }
         }
     }
 
@@ -362,6 +459,7 @@ class MediaStreamer(private val context: Context) {
             } catch (_: Exception) {}
 
             var lastGoodFrame: ByteArray? = null
+            var plcBuf = ByteArray(960)
             var targetBufferMs = minTargetMs
             var lastKnownUnderruns = try { track.underrunCount } catch (_: Exception) { 0 }
             var lastUnderrunCheckMs = System.currentTimeMillis()
@@ -425,12 +523,15 @@ class MediaStreamer(private val context: Context) {
 
                     // 0ms Packet Loss Concealment (attenuated repeat of last frame before lost gap)
                     val prevGood = lastGoodFrame
-                    if (chunkToWrite.lostPacketsBefore > 0 && prevGood != null) {
+                    if (chunkToWrite.lostPacketsBefore > 0 && prevGood != null && prevGood.size >= 2) {
+                        if (plcBuf.size < prevGood.size) {
+                            plcBuf = ByteArray(prevGood.size)
+                        }
                         val plcCount = chunkToWrite.lostPacketsBefore.coerceAtMost(2)
                         for (p in 0 until plcCount) {
                             val gain = if (p == 0) 0.72f else 0.42f
-                            val plcData = attenuatePcm16(prevGood, gain)
-                            activeTrack.write(plcData, 0, plcData.size, AudioTrack.WRITE_BLOCKING)
+                            attenuatePcm16Into(prevGood, gain, plcBuf)
+                            activeTrack.write(plcBuf, 0, prevGood.size, AudioTrack.WRITE_BLOCKING)
                         }
                     }
 
@@ -447,21 +548,56 @@ class MediaStreamer(private val context: Context) {
     }
 
     private fun startGroupMixerPlaybackThread(track: AudioTrack) {
-        playbackThread = Thread({
+        groupMixerThread = Thread({
             try {
                 Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
             } catch (_: Exception) {}
 
+            val slotDurationNs = 20_000_000L
             val framesBuffer = ArrayList<ByteArray>(8)
+            val emptyKeys = ArrayList<String>(8)
+            var mixAcc = IntArray(320)
+            var mixOut = ByteArray(640)
+            var nextSlotNs = 0L
+
             while (isPlaying) {
                 try {
                     framesBuffer.clear()
+                    emptyKeys.clear()
+                    var mixedBytes: ByteArray? = null
+                    var mixedLen = 0
+
                     synchronized(mixerLock) {
-                        if (mixerQueues.values.none { it.isNotEmpty() }) {
+                        while (isPlaying && mixerQueues.values.none { it.isNotEmpty() }) {
+                            nextSlotNs = 0L
+                            mixerWaitingForData = true
                             mixerLock.wait(25L)
                         }
+                        mixerWaitingForData = false
                         if (!isPlaying) return@Thread
-                        val emptyKeys = mutableListOf<String>()
+
+                        val nowNs = System.nanoTime()
+                        if (nextSlotNs == 0L || (nowNs - nextSlotNs) > slotDurationNs * 2L) {
+                            // Align first 20ms slot from initial arrival (or resync after >2-slot OS stall)
+                            nextSlotNs = nowNs + slotDurationNs
+                        }
+
+                        while (isPlaying) {
+                            val remainingNs = nextSlotNs - System.nanoTime()
+                            if (remainingNs <= 0L) break
+                            val waitMs = remainingNs / 1_000_000L
+                            val waitNanos = (remainingNs % 1_000_000L).toInt()
+                            mixerLock.wait(waitMs, waitNanos)
+                        }
+                        if (!isPlaying) return@Thread
+
+                        val afterWaitNs = System.nanoTime()
+                        nextSlotNs = if (afterWaitNs - nextSlotNs > slotDurationNs * 2L) {
+                            afterWaitNs + slotDurationNs
+                        } else {
+                            nextSlotNs + slotDurationNs
+                        }
+
                         mixerQueues.forEach { (key, q) ->
                             val frame = q.removeFirstOrNull()
                             if (frame != null) {
@@ -471,7 +607,8 @@ class MediaStreamer(private val context: Context) {
                                 emptyKeys.add(key)
                             }
                         }
-                        for (k in emptyKeys) {
+                        for (i in 0 until emptyKeys.size) {
+                            val k = emptyKeys[i]
                             val q = mixerQueues[k]
                             if (q != null && q.isEmpty()) {
                                 mixerQueues.remove(k, q)
@@ -479,11 +616,38 @@ class MediaStreamer(private val context: Context) {
                         }
                     }
 
-                    if (framesBuffer.isNotEmpty()) {
-                        val mixed = mixMonoPcm16Frames(framesBuffer)
-                        if (mixed.isNotEmpty()) {
-                            track.write(mixed, 0, mixed.size, AudioTrack.WRITE_BLOCKING)
+                    if (framesBuffer.size == 1) {
+                        mixedBytes = framesBuffer[0]
+                        mixedLen = mixedBytes.size
+                    } else if (framesBuffer.size > 1) {
+                        val maxEvenBytes = framesBuffer.maxOf { it.size } and 0x7FFFFFFE
+                        if (maxEvenBytes > 0) {
+                            val sampleCount = maxEvenBytes / 2
+                            if (mixAcc.size < sampleCount) mixAcc = IntArray(sampleCount)
+                            if (mixOut.size < maxEvenBytes) mixOut = ByteArray(maxEvenBytes)
+                            Arrays.fill(mixAcc, 0, sampleCount, 0)
+                            for (fIdx in 0 until framesBuffer.size) {
+                                val frame = framesBuffer[fIdx]
+                                val count = minOf(sampleCount, frame.size / 2)
+                                for (s in 0 until count) {
+                                    val idx = s * 2
+                                    val sample = ((frame[idx + 1].toInt() shl 8) or (frame[idx].toInt() and 0xFF)).toShort().toInt()
+                                    mixAcc[s] += sample
+                                }
+                            }
+                            for (s in 0 until sampleCount) {
+                                val mixed = mixAcc[s].coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+                                val idx = s * 2
+                                mixOut[idx] = (mixed and 0xFF).toByte()
+                                mixOut[idx + 1] = ((mixed ushr 8) and 0xFF).toByte()
+                            }
+                            mixedBytes = mixOut
+                            mixedLen = maxEvenBytes
                         }
+                    }
+
+                    if (mixedBytes != null && mixedLen > 0) {
+                        track.write(mixedBytes, 0, mixedLen, AudioTrack.WRITE_BLOCKING)
                     }
                 } catch (_: InterruptedException) {
                     break
@@ -516,7 +680,9 @@ class MediaStreamer(private val context: Context) {
                 q.removeFirst()
             }
             q.addLast(data)
-            mixerLock.notifyAll()
+            if (mixerWaitingForData) {
+                mixerLock.notifyAll()
+            }
         }
     }
 
@@ -527,48 +693,76 @@ class MediaStreamer(private val context: Context) {
     }
 
     fun stop() {
-        isCapturing = false
-        isPlaying = false
+        stopAndAwait(500L)
+    }
 
-        synchronized(mixerLock) {
-            mixerQueues.clear()
-            mixerLock.notifyAll()
+    fun stopAndAwait(timeoutMs: Long = 1000L) {
+        val cap: Thread?
+        val play: Thread?
+        val mixer: Thread?
+        val recToRelease: AudioRecord?
+        val trackToRelease: AudioTrack?
+        val projToStop: MediaProjection?
+        val cbToUnregister: MediaProjection.Callback?
+
+        synchronized(lifecycleLock) {
+            stopGen++
+            isCapturing = false
+            isPlaying = false
+            onProjectionStoppedCallback = null
+
+            synchronized(mixerLock) {
+                mixerQueues.clear()
+                mixerWaitingForData = false
+                mixerLock.notifyAll()
+            }
+            playbackQueue?.clear()
+
+            try { audioRecord?.stop() } catch (_: Exception) {}
+            try { audioTrack?.stop() } catch (_: Exception) {}
+
+            cap = captureThread
+            play = playbackThread
+            mixer = groupMixerThread
+            captureThread = null
+            playbackThread = null
+            groupMixerThread = null
+            cap?.interrupt()
+            play?.interrupt()
+            mixer?.interrupt()
+
+            recToRelease = audioRecord
+            audioRecord = null
+            trackToRelease = audioTrack
+            audioTrack = null
+            playbackQueue = null
+
+            projToStop = mediaProjection
+            cbToUnregister = projectionCallback
+            mediaProjection = null
+            projectionCallback = null
         }
-        playbackQueue?.clear()
 
-        try { audioRecord?.stop() } catch (_: Exception) {}
-        try { audioTrack?.stop() } catch (_: Exception) {}
+        val deadlineMs = System.currentTimeMillis() + timeoutMs.coerceAtLeast(0L)
+        joinBounded(cap, deadlineMs)
+        joinBounded(play, deadlineMs)
+        joinBounded(mixer, deadlineMs)
 
-        val cap = captureThread
-        val play = playbackThread
-        captureThread = null
-        playbackThread = null
-        cap?.interrupt()
-        play?.interrupt()
-        val self = Thread.currentThread()
-        if (cap != null && cap !== self) {
-            try { cap.join(500L) } catch (_: InterruptedException) {}
+        try { recToRelease?.release() } catch (_: Exception) {}
+        try { trackToRelease?.release() } catch (_: Exception) {}
+        if (projToStop != null) {
+            if (cbToUnregister != null) {
+                try { projToStop.unregisterCallback(cbToUnregister) } catch (_: Exception) {}
+            }
+            try { projToStop.stop() } catch (_: Exception) {}
         }
-        if (play != null && play !== self) {
-            try { play.join(500L) } catch (_: InterruptedException) {}
-        }
-
-        playbackQueue = null
-
-        try { audioRecord?.release() } catch (_: Exception) {}
-        audioRecord = null
-
-        try { audioTrack?.release() } catch (_: Exception) {}
-        audioTrack = null
-
-        try { mediaProjection?.stop() } catch (_: Exception) {}
-        mediaProjection = null
     }
 
     companion object {
-        internal fun isDigitalSilence(data: ByteArray, peakThreshold: Int = 2): Boolean {
-            if (data.size < 2) return true
-            for (i in 0 until data.size - 1 step 2) {
+        internal fun isDigitalSilence(data: ByteArray, peakThreshold: Int = 2, length: Int = data.size): Boolean {
+            val len = minOf(length, data.size)
+            if (len < 2) return true
+            for (i in 0 until len - 1 step 2) {
                 val sample = ((data[i + 1].toInt() shl 8) or (data[i].toInt() and 0xFF)).toShort().toInt()
                 val magnitude = if (sample == Int.MIN_VALUE) Int.MAX_VALUE else abs(sample)
                 if (magnitude > peakThreshold) return false
@@ -576,11 +770,12 @@ class MediaStreamer(private val context: Context) {
             return true
         }
 
-        internal fun isVoiceSilenceRms(data: ByteArray, rmsThreshold: Float): Boolean {
-            val numSamples = data.size / 2
+        internal fun isVoiceSilenceRms(data: ByteArray, rmsThreshold: Float, length: Int = data.size): Boolean {
+            val len = minOf(length, data.size)
+            val numSamples = len / 2
             if (numSamples == 0) return true
             var sum = 0.0
-            for (i in 0 until data.size - 1 step 2) {
+            for (i in 0 until len - 1 step 2) {
                 val sample = ((data[i + 1].toInt() shl 8) or (data[i].toInt() and 0xFF)).toShort().toDouble()
                 sum += sample * sample
             }
@@ -621,9 +816,8 @@ class MediaStreamer(private val context: Context) {
             return out
         }
 
-        internal fun attenuatePcm16(input: ByteArray, gain: Float): ByteArray {
-            if (input.size < 2) return input
-            val out = ByteArray(input.size)
+        internal fun attenuatePcm16Into(input: ByteArray, gain: Float, out: ByteArray) {
+            if (input.size < 2) return
             for (i in 0 until input.size - 1 step 2) {
                 val sample = ((input[i + 1].toInt() shl 8) or (input[i].toInt() and 0xFF)).toShort().toFloat()
                 val scaled = (sample * gain).roundToInt()
@@ -631,6 +825,12 @@ class MediaStreamer(private val context: Context) {
                 out[i] = (scaled and 0xFF).toByte()
                 out[i + 1] = ((scaled ushr 8) and 0xFF).toByte()
             }
+        }
+
+        internal fun attenuatePcm16(input: ByteArray, gain: Float): ByteArray {
+            if (input.size < 2) return input
+            val out = ByteArray(input.size)
+            attenuatePcm16Into(input, gain, out)
             return out
         }
 
